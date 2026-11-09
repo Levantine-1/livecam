@@ -46,5 +46,5 @@ resource "aws_route53_record" "livecam_lan" {
   name     = "livecam-lan.levantine.io"
   type     = "A"
   ttl      = 300
-  records  = ["10.69.69.133"]
+  records  = ["10.69.69.50"]
 }
