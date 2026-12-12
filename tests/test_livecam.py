@@ -285,8 +285,72 @@ def main():
     token = re.search(r'let TOKEN = "([^"]+)"', page).group(1)
 
     r = c.get("/", headers={"Host": LAN})
+    lan_page = r.get_data(as_text=True)
     check("home banner absent on the LAN hostname",
-          'id="homeBanner"' not in r.get_data(as_text=True))
+          'id="homeBanner"' not in lan_page)
+
+    # --- compatible mode, for browsers the dashboard can't play in ---
+    # LAN only: every byte on the public route is billed egress. The links
+    # start hidden and are revealed client-side only when a stream fails.
+    # Its own client, signed in on the LAN host: the test client keeps
+    # cookies per host, so `c`'s public-host session isn't sent here.
+    lan_c = app.test_client()
+    r = lan_c.post("/login", data={"username": "admin", "password": PASSWORD},
+                   headers={"Host": LAN})
+    check("admin can sign in on the LAN hostname", r.status_code == 302, r.status_code)
+    lan_page = lan_c.get("/", headers={"Host": LAN}).get_data(as_text=True)
+    lan_token = re.search(r'let TOKEN = "([^"]+)"', lan_page).group(1)
+    c, pub_c = lan_c, c   # the checks below run on the LAN session
+    check("compat links rendered on the LAN, one per tile, hidden",
+          lan_page.count('class="compatLink"') == 2
+          and 'href="/compat/the-boiz" hidden' in lan_page,
+          lan_page.count('class="compatLink"'))
+    check("compat links and watchdog absent on the public hostname",
+          'class="compatLink' not in page and 'href="/compat/' not in page)
+
+    r = c.get("/compat/the-boiz", headers={"Host": LAN})
+    compat_page = r.get_data(as_text=True)
+    check("compat page renders on the LAN for a permitted camera",
+          r.status_code == 200 and "The Boiz" in compat_page, r.status_code)
+    check("compat page loads the vendored hls.js, not a CDN",
+          'src="/static/hls.min.js"' in compat_page and "cdn" not in compat_page.lower())
+    compat_token = re.search(r'var TOKEN = "([^"]+)"', compat_page).group(1)
+    r = c.post("/api/heartbeat", json={"token": compat_token}, headers={"Host": LAN})
+    check("compat page's token is a live session the heartbeat accepts",
+          r.status_code == 200 and r.get_json().get("ok") is True, r.status_code)
+    check("compat page mints its own token rather than reusing the dashboard's",
+          compat_token != lan_token)
+
+    r = pub_c.get("/compat/the-boiz", headers={"Host": PUB})
+    check("compat page is 404 on the public hostname", r.status_code == 404, r.status_code)
+    r = c.get("/compat/baby-cam", headers={"Host": LAN})
+    check("compat page refuses a camera the user may not see", r.status_code == 403,
+          r.status_code)
+    r = app.test_client().get("/compat/the-boiz", headers={"Host": LAN, "Accept": "text/html"})
+    check("compat page redirects to login when logged out",
+          r.status_code == 302 and "/login" in r.headers["Location"], r.status_code)
+
+    r = c.get("/static/hls.min.js", headers={"Host": LAN})
+    check("hls.js is served from the app itself",
+          r.status_code == 200 and len(r.data) > 100_000, r.status_code)
+    r.close()
+
+    # The whole point of compatible mode is browsers too old for modern
+    # JavaScript, so its own script -- and the dashboard's watchdog that
+    # reveals the links when the main script dies -- must stay ES5. Crude
+    # token checks, but they catch the realistic ways it would regress.
+    def modern_syntax(src):
+        src = re.sub(r"//[^\n]*", "", src)   # comments may mention anything
+        return [t for t in ("=>", "`", "let ", "const ", "fetch(", "async ", "await ",
+                            "?.", "??", "class ")
+                if t in src]
+    compat_js = compat_page.rsplit("<script>", 1)[1].split("</script>")[0]
+    check("compat page script is ES5", not modern_syntax(compat_js), modern_syntax(compat_js))
+    watchdog_js = lan_page.split("Watchdog for the compatible-mode links", 1)[1]
+    watchdog_js = watchdog_js.split("</script>", 1)[0]
+    check("dashboard's compat watchdog is ES5", not modern_syntax(watchdog_js),
+          modern_syntax(watchdog_js))
+    c = pub_c   # back to the public-host session the rest of the suite uses
 
     # Regression guard. preload="none" on the tiles is a data-saving hint that
     # mobile Chrome honours far more literally than desktop: tiles painted one
