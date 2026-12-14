@@ -112,35 +112,6 @@ dismissible banner on that hostname only, linking to the LAN one. It is
 never shown on the LAN hostname, and dismissal is remembered per browser and
 per hostname in `localStorage`.
 
-## Compatible mode (old TV browsers)
-
-Some browsers can't play either dashboard transport. The trigger was a 2019
-Samsung TV (Tizen 5, an old Chromium). The endless chunked MP4 never starts,
-and HLS handed straight to `<video>` only plays in WebKit. Those browsers do
-have Media Source Extensions, which is how Netflix and YouTube play there.
-So `/compat/<camera>` feeds the same HLS playlist (`live_hls()` /
-`hls_proxy()`) through hls.js instead: one camera, full screen, with digital
-zoom and pan as big buttons a TV remote's pointer can hit.
-
-- **LAN only.** It returns 404 on the public hostname, since every byte there
-  is billed egress.
-- **No new access.** It mints its own token like the dashboard does, so the
-  heartbeat, audit, permission and audio checks are all unchanged.
-- **Reached by a link that only appears on failure.** The link appears on a
-  tile once MP4 and HLS have both failed, and in the expanded view when it
-  can't start. A small separate ES5 watchdog in `index.html` also reveals it
-  after 12s with no video, which covers engines too old to run the main
-  script at all.
-- **ES5 only.** `compat.html` and that watchdog must stay ES5. The tests
-  check for modern syntax.
-
-hls.js is vendored at `static/hls.min.js`, **v1.5.20** from the npm registry,
-integrity
-`sha512-uu0VXUK52JhihhnN/MVVo1lvqNNuhoxkonqgO3IpjvQiGpJBdIXMGkofjQb/j9zvV7a1SW8U9g1FslWx/1HOiQ==`
-(Apache-2.0, see `static/hls.js.LICENSE`). It's served from the app itself, not a CDN, so the
-page works on networks that filter DNS. To upgrade, replace the file,
-confirm the new build is still ES5, and update this line.
-
 ## Audit log
 
 `/audit` lists every visit to the live view over the last 30 days: when, which

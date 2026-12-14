@@ -28,17 +28,7 @@
   .usage .bar span.high { background:#d08b2f; }
   .usage .bar span.over { background:#d0552f; }
   .grid { display:grid; gap:1rem; padding:1rem; grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr)); }
-  figure { position:relative; margin:0; background:#1c1f26; border:1px solid #2a2f3a; border-radius:8px; overflow:hidden; cursor:pointer; }
-  /* "Compatible mode" fallback (LAN only): revealed on a tile, or in the
-     expanded view, once the normal stream has failed. Big enough to hit with
-     a TV remote's pointer. */
-  .compatLink { position:absolute; left:50%; top:40%; transform:translate(-50%,-50%);
-                padding:.8rem 1.4rem; border-radius:999px; background:#2f6fd0; color:#fff;
-                font-size:1.05rem; font-weight:600; text-decoration:none; white-space:nowrap;
-                box-shadow:0 2px 12px rgba(0,0,0,.6); }
-  .compatLink:hover, .compatLink:focus { background:#3f82ea; outline:3px solid #7db3ff; }
-  .compatLink.inline { position:static; transform:none; display:inline-block; margin:.5rem 1rem; }
-  .compatLink[hidden] { display:none; }
+  figure { margin:0; background:#1c1f26; border:1px solid #2a2f3a; border-radius:8px; overflow:hidden; cursor:pointer; }
   figure:hover { border-color:#3d4757; }
   figure video { width:100%; display:block; background:#000; aspect-ratio:16/9; object-fit:contain; }
   figcaption { display:flex; align-items:center; gap:.5rem; padding:.5rem .75rem; font-size:.9rem; }
@@ -182,9 +172,6 @@
          is what actually controls the bandwidth. -->
     <video data-camera="{{ cam.name }}" autoplay muted playsinline
            disablepictureinpicture disableremoteplayback></video>
-    {% if compat_available %}
-    <a class="compatLink" href="{{ url_for('compat', camera=cam.name) }}" hidden>&#9654; Watch live (compatible mode)</a>
-    {% endif %}
     <figcaption>
       {{ cam.label }}
       <span class="badge res">&mdash;</span>
@@ -242,9 +229,6 @@
     <video id="overlayVideo" autoplay playsinline muted></video>
   </div>
   <p class="notice" id="overlayNotice" hidden></p>
-  {% if compat_available %}
-  <a class="compatLink inline" id="overlayCompat" href="#" hidden>&#9654; Watch this camera in compatible mode</a>
-  {% endif %}
 
   <!-- Rendered unconditionally, like the sound button above -- shown or
        hidden per expanded camera in JS, since PTZ is granted per camera,
@@ -330,36 +314,6 @@
 </dialog>
 
 {% include "_lan_switch.html" %}
-
-{% if compat_available %}
-<script>
-// Watchdog for the compatible-mode links, kept apart from the main script
-// below and written in ES5 on purpose. The main script is what normally
-// reveals a tile's link when its stream fails -- but on an engine too old to
-// run that script (a 2019 Samsung TV threw on one too-new call and nothing
-// after it ran), no failure handler ever fires. A separate <script> still
-// runs when another one throws, so this checks on its own: any tile with no
-// decoded video after a while gets its link. The links also stop the click
-// reaching the tile, which would otherwise expand the camera on the way out.
-(function () {
-  var WAIT_MS = 12000;
-  var links = document.querySelectorAll('#grid .compatLink');
-  for (var i = 0; i < links.length; i++) {
-    links[i].addEventListener('click', function (e) { e.stopPropagation(); });
-  }
-  setTimeout(function () {
-    var overlay = document.getElementById('overlay');
-    if (overlay && !overlay.hidden) return;   // tiles are stopped on purpose
-    var figures = document.querySelectorAll('#grid figure');
-    for (var j = 0; j < figures.length; j++) {
-      var video = figures[j].querySelector('video');
-      var link = figures[j].querySelector('.compatLink');
-      if (video && link && !(video.currentTime > 0)) link.hidden = false;
-    }
-  }, WAIT_MS);
-})();
-</script>
-{% endif %}
 
 <script>
 // Tiles deliberately pull the camera's own low-res substream (~0.65 Mbps)
@@ -470,10 +424,7 @@ function urlFor(cam, q, audio, t, conn) {
 // never arrive.
 const TRANSPORT_TIMEOUT_MS = 6000;
 
-// onFailed, when given, runs only once BOTH transports have failed -- unlike
-// onBlocked, which also covers an autoplay refusal that a tap would fix. It
-// is what offers compatible mode, which only helps the former.
-function startStream(v, cam, quality, audio, onBlocked, onStatus, conn, onFailed) {
+function startStream(v, cam, quality, audio, onBlocked, onStatus, conn) {
   const tried = new Set();
   // Only the overlay passes onStatus -- tiles have nowhere to show it (and
   // no need to: this exists so a full-screen blank video says *something*
@@ -511,9 +462,8 @@ function startStream(v, cam, quality, audio, onBlocked, onStatus, conn, onFailed
       const other = t === 'hls' ? 'mp4' : 'hls';
       if (!tried.has(other)) {
         attempt(other);
-      } else {
-        if (onFailed) onFailed();
-        if (onBlocked) onBlocked();
+      } else if (onBlocked) {
+        onBlocked();
       }
     };
 
@@ -554,8 +504,6 @@ function stopVideo(v) {
 }
 
 const notice = document.getElementById('overlayNotice');
-// Absent off the LAN, where compatible mode isn't offered.
-const overlayCompat = document.getElementById('overlayCompat');
 function say(msg) {
   if (!msg) { notice.hidden = true; return; }
   notice.textContent = msg;
@@ -581,18 +529,7 @@ tiles.forEach(v => showRes(v, v.closest('figure').querySelector('.res')));
 showRes(overlayVideo, document.getElementById('overlayRes'));
 
 function startTiles() {
-  tiles.forEach(v => startStream(v, v.dataset.camera, 'sub', false, showTapToPlay,
-                                 null, null, () => offerCompat(v)));
-}
-
-// Reveal a tile's compatible-mode link (rendered on the LAN only, so this is
-// a no-op elsewhere). Once shown it stays: a stream that later recovers
-// doesn't make the fallback wrong, and a link that blinks in and out with
-// each retry would be impossible to hit with a TV remote.
-function offerCompat(v) {
-  const fig = v.closest('figure');
-  const link = fig && fig.querySelector('.compatLink');
-  if (link) link.hidden = false;
+  tiles.forEach(v => startStream(v, v.dataset.camera, 'sub', false, showTapToPlay));
 }
 
 // Tiles have no post-'playing' watcher otherwise -- startStream()'s own
@@ -618,8 +555,7 @@ function watchTilesForStall() {
       if (state.stuck >= TILE_STALL_TICKS && Date.now() - state.lastAttempt >= TILE_RECONNECT_MIN_GAP_MS) {
         state.stuck = 0;
         state.lastAttempt = Date.now();
-        startStream(v, v.dataset.camera, 'sub', false, showTapToPlay,
-                    null, null, () => offerCompat(v));
+        startStream(v, v.dataset.camera, 'sub', false, showTapToPlay);
       }
       tileStallState.set(v, state);
     });
@@ -710,22 +646,10 @@ function loadOverlay(cam, quality, audio) {
     qualitySecondaryBtn.classList.toggle('on', !onMain);
     qualitySecondaryBtn.setAttribute('aria-pressed', String(!onMain));
   }
-  // crypto.randomUUID is Chrome 92+. Old TV engines lack it, and throwing
-  // here would stop the expanded view before any fallback could be offered.
-  // The id only pairs this page's rate display with its own stream, so it
-  // needs to be unique, not cryptographic.
-  const connId = (window.crypto && crypto.randomUUID)
-    ? crypto.randomUUID()
-    : Date.now().toString(36) + Math.random().toString(36).slice(2);
+  const connId = crypto.randomUUID();
   watchUsage(connId);
-  const offerOverlayCompat = () => {
-    if (!overlayCompat) return;
-    overlayCompat.href = '/compat/' + encodeURIComponent(cam);
-    overlayCompat.hidden = false;
-  };
   startStream(overlayVideo, cam, quality, audio,
-              () => say('Tap the video to start playback.'), say, connId,
-              offerOverlayCompat);
+              () => say('Tap the video to start playback.'), say, connId);
   watchForStall();
 }
 
@@ -760,7 +684,6 @@ function expand(cam) {
   if (talkBtn) talkBtn.hidden = !TALK_CAMERAS.has(cam);
   overlay.hidden = false;
   say('');
-  if (overlayCompat) overlayCompat.hidden = true;
   autoDowngraded = false;
   resetZoom();
   // Muted and audio-free by default. Sound is a separate, explicit act --
@@ -1486,8 +1409,7 @@ async function refreshUsage() {
 // playing from inside this handler is what makes it work.
 tapToPlay.addEventListener('click', () => {
   tapToPlay.hidden = true;
-  tiles.forEach(v => startStream(v, v.dataset.camera, 'sub', false,
-                                 null, null, null, () => offerCompat(v)));
+  tiles.forEach(v => startStream(v, v.dataset.camera, 'sub', false));
 });
 
 // --- background: stop streaming, pick up where it left off -------------------

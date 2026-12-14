@@ -2331,48 +2331,10 @@ def dashboard():
         # There is a session here, so switching hosts needs a handoff token;
         # the login page has none and needs none.
         authed=True,
-        # The per-camera "compatible mode" fallback, LAN only -- see compat().
-        compat_available=not is_public_request(),
         # The banner and the LAN probe are both nudges for people already at
         # home on the public URL, so both only make sense on that hostname
         # -- and only if a LAN hostname exists to send them to.
         **lan_switch_context(),
-    )
-
-
-@app.route("/compat/<camera>")
-@login_required
-def compat(camera):
-    """One camera, live, for browsers the dashboard can't play in.
-
-    Old smart-TV browsers (a 2019 Samsung's Tizen engine was the trigger)
-    can't play either of the dashboard's transports: the endless chunked MP4,
-    or HLS handed straight to <video>, which only WebKit plays natively. They
-    do have Media Source Extensions, which is how Netflix and YouTube run
-    there, so this page feeds the same HLS playlist through hls.js instead.
-    Nothing about the stream itself is new: hls.js fetches live_hls() and
-    hls_proxy() exactly as Safari does, with the same token, heartbeat and
-    permission checks, so this page grants nothing the dashboard doesn't.
-
-    LAN only. Every byte on the public route is billed egress, and the only
-    viewer this exists for is a screen at home.
-    """
-    if is_public_request():
-        abort(404)
-    username = current_user()
-    allowed_cameras, _, _, _ = check_permission(username, load_permissions())
-    if camera not in allowed_cameras:
-        abort(403)
-
-    token = _mint_token(username)
-    audit_start(token, username, session.get("sid"))
-    return render_template(
-        "compat.html",
-        camera=camera,
-        label=display_name(camera),
-        token=token,
-        # LAN only, so nothing to save by defaulting to SD.
-        default_quality="full",
     )
 
 
