@@ -200,7 +200,7 @@ applies this repo's own `terraform/` (ECR repo, GitHub OIDC IAM role, the
 and pushes the image to ECR, then triggers the same Semaphore "Deploy
 Container" template thisper uses. The container name (`livecam`) is
 registered in the ansible repo's
-`inventories/production/group_vars/VMWareDockerHosts`, which is also where
+`inventories/production/group_vars/DockerHosts`, which is also where
 its env vars, Vault-injected secrets and volumes are declared.
 
 ## Config
