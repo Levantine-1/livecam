@@ -4,7 +4,7 @@ environment = "prod"
 region = "us-west-2"
 
 # HashiCorp Vault Configs
-vault_address = "http://vault.internal.levantine.io:8200"
+vault_address = "https://vault.levantine.io:8443"
 # NOTE: passed in via -var "vault_token=${VAULT_TOKEN}" from the GitHub
 # Actions secret at deploy time, matching thisper's convention -- never
 # committed here.
