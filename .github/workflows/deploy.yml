@@ -30,6 +30,19 @@ jobs:
           role-to-assume: arn:aws:iam::975050308029:role/github_actions_livecam
           aws-region: us-west-2
 
+      - name: Log in to Vault with GitHub's OIDC token
+        # No Vault or Semaphore token is stored in GitHub (since 2026-12-18):
+        # Vault trusts this repo's master-branch OIDC token (role ci-livecam,
+        # ansible roles/applications/hashicorp_vault/configure_github_jwt.yml).
+        uses: hashicorp/vault-action@v3
+        with:
+          url: https://vault.levantine.io:8443
+          method: jwt
+          path: jwt-github
+          role: ci-livecam
+          jwtGithubAudience: https://vault.levantine.io
+          exportToken: true
+
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
         with:
@@ -42,8 +55,6 @@ jobs:
       - name: Terraform Apply
         run: terraform apply -auto-approve -var-file=vars/production.tfvars -var "vault_token=${VAULT_TOKEN}"
         working-directory: terraform
-        env:
-          VAULT_TOKEN: ${{ secrets.VAULT_TOKEN }}
 
   build_and_push_container:
     name: Build and Push Container to ECR
@@ -82,12 +93,29 @@ jobs:
     # self-hosted: Semaphore is only reachable from inside the homelab
     # network, matching thisper's equivalent job.
     runs-on: self-hosted
+    permissions:
+      id-token: write
+      contents: read
     needs: build_and_push_container
     steps:
+      - name: Log in to Vault with GitHub's OIDC token
+        # No Vault or Semaphore token is stored in GitHub (since 2026-12-18):
+        # Vault trusts this repo's master-branch OIDC token (role ci-livecam,
+        # ansible roles/applications/hashicorp_vault/configure_github_jwt.yml).
+        uses: hashicorp/vault-action@v3
+        with:
+          url: https://vault.levantine.io:8443
+          method: jwt
+          path: jwt-github
+          role: ci-livecam
+          jwtGithubAudience: https://vault.levantine.io
+          exportToken: true
+          secrets: |
+            kv/data/semaphore/ci_api_token token | SEMAPHORE_API_TOKEN
+
       - name: Trigger "Deploy Container" Semaphore template
         env:
           SEMAPHORE_URL: http://service.internal.levantine.io:3000
-          SEMAPHORE_API_TOKEN: ${{ secrets.SEMAPHORE_API_TOKEN }}
           CONTAINER_NAME: ${{ env.service_name }}
         run: |
           python3 - <<'PYEOF'
