@@ -1,5 +1,5 @@
 data "vault_generic_secret" "aws_delegation_creds" {
-  path = "kv/aws/iam_access_keys/subdomain_delegation"
+  path = "aws-delegate/static-creds/terraform_admin"  # rotated by Vault (aws-delegate/ engine) since 2026-12-18
 }
 
 provider "aws" {
