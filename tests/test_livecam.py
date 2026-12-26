@@ -10,6 +10,7 @@ assertion is about this app's own decisions.
     python tests/test_livecam.py
 """
 
+import logging
 import os
 import re
 import sqlite3
@@ -1446,15 +1447,149 @@ def main():
         # camera would have.
         check("a stall-forced downgrade is tracked so recovery can try climbing back",
               "autoDowngraded = true" in js)
-        check("a sustained healthy period after an auto-downgrade retries full quality",
-              "AUTO_UPGRADE_STABLE_S" in js and "loadOverlay(current, 'full'" in js)
+        # 2026-12-26: HD comes back after 10s of clean SD, the wait doubling
+        # each time HD fails again soon after (capped at 60s), and only after
+        # an invisible trial and the server's /api/hd-ready say it will work.
+        check("an auto-downgrade retries full quality via the HD trial",
+              "loadOverlay(cam, 'full'" in js and "function trialHd(" in js
+              and "/api/hd-ready" in js)
+        check("the HD retry wait starts at 10s and is capped at 60s",
+              "HD_WAIT_MIN_S = 10;" in js and "HD_WAIT_MAX_S = 60;" in js
+              and "Math.min(hdWaitS * 2, HD_WAIT_MAX_S)" in js)
+        check("HD drops to SD after a 3s stall, not 8s", "STALL_DOWNGRADE_S = 3;" in js)
+        # The two-frame flip-flop kept currentTime moving, so a check that
+        # only looked for currentTime standing still never noticed it.
+        check("the health monitor detects media time going backwards",
+              "wentBack" in js[js.index("function watchForStall("):js.index("async function tryHdAgain(")])
+        check("the health monitor uses requestVideoFrameCallback where available",
+              "requestVideoFrameCallback" in js and "HAS_RVFC" in js)
+        check("tiles reconnect when media time goes backwards",
+              "wentBack" in js[js.index("function watchTilesForStall("):js.index("function showTapToPlay(")])
+        check("the HD trial player is muted and never shown",
+              "trialVideo.muted = true" in js and "opacity:0" in js)
+        check("collapsing the view abandons an HD trial in progress",
+              "abortTrial()" in js[js.index("function collapse("):js.index("// --- quality")])
+        check("the player sends telemetry to /api/player-stats", "/api/player-stats" in js)
         # A quality button the viewer clicks themselves must not be treated
         # as something to second-guess later.
         for handler_name in ("qualityMainBtn", "qualitySecondaryBtn"):
-            start = js.index(f"if ({handler_name}) {{")
+            # The click handler itself, not the first mention of the button
+            # (setQualityButtons() also starts with `if (qualityMainBtn) {`).
+            start = js.index(f"{handler_name}.addEventListener('click'")
             handler_body = js[start:js.index("});", start)]
             check(f"clicking {handler_name} clears the auto-downgrade flag",
                   "autoDowngraded = false" in handler_body)
+
+    # --- HD readiness (2026-12-26) ---
+    # The player asks before climbing back from SD to HD. "Ready" means the
+    # camera's HD feed is arriving at go2rtc and an HD slot is free.
+    hd_c = app.test_client()
+    hd_c.post("/login", data={"username": "admin", "password": PASSWORD}, headers={"Host": LAN})
+    r = app.test_client().get("/api/hd-ready?camera=the-boiz", headers={"Host": LAN})
+    check("hd-ready requires login", r.status_code == 401, r.status_code)
+    r = hd_c.get("/api/hd-ready?camera=not-a-camera", headers={"Host": LAN})
+    check("hd-ready refuses a camera the user can't see", r.status_code == 403, r.status_code)
+
+    class FakeStatus:
+        status_code = 200
+
+        def __init__(self, data):
+            self._data = data
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self._data
+
+    feed = {"bytes": 10_000_000, "step": 1_000_000, "producers": True}
+    asked = []
+
+    def fake_status(url, params=None, timeout=None, **kw):
+        asked.append((url, dict(params or {})))
+        if not feed["producers"]:
+            return FakeStatus({"producers": []})
+        feed["bytes"] += feed["step"]
+        return FakeStatus({"producers": [{"bytes_recv": feed["bytes"]}]})
+
+    real_get, real_sleep = livecam.requests.get, livecam.time.sleep
+    try:
+        livecam.requests.get = fake_status
+        livecam.time.sleep = lambda s: None
+
+        def ask():
+            livecam._hd_samples.clear()
+            return hd_c.get("/api/hd-ready?camera=the-boiz", headers={"Host": LAN}).get_json()
+
+        info = ask()
+        check("hd-ready: ready while the camera's HD feed is flowing", info["ready"] is True, info)
+        check("hd-ready asks go2rtc about the camera's own HD source",
+              asked and asked[-1][0].endswith("/api/streams") and asked[-1][1] == {"src": "the-boiz"},
+              asked[-1:])
+        feed["step"] = 0
+        info = ask()
+        check("hd-ready: not ready when the HD feed has stopped growing",
+              info["ready"] is False and "stalled" in info["reason"], info)
+        feed["producers"] = False
+        info = ask()
+        check("hd-ready: not ready when go2rtc has no HD producer",
+              info["ready"] is False and "not reporting" in info["reason"], info)
+        feed.update(producers=True, step=1_000_000)
+        with livecam._sessions_lock:
+            fillers = [object() for _ in range(livecam.MAX_FULL_QUALITY_SESSIONS)]
+            livecam._full_streams.update(fillers)
+        try:
+            info = ask()
+        finally:
+            with livecam._sessions_lock:
+                livecam._full_streams.difference_update(fillers)
+        check("hd-ready: not ready when every HD slot is taken",
+              info["ready"] is False and info["slots_free"] == 0, info)
+        # Polls a second apart share one go2rtc call.
+        livecam._hd_samples.clear()
+        hd_c.get("/api/hd-ready?camera=the-boiz", headers={"Host": LAN})
+        before = len(asked)
+        hd_c.get("/api/hd-ready?camera=the-boiz", headers={"Host": LAN})
+        check("hd-ready caches its go2rtc sample briefly", len(asked) == before, len(asked) - before)
+    finally:
+        livecam.requests.get, livecam.time.sleep = real_get, real_sleep
+        livecam._hd_samples.clear()
+
+    # --- player telemetry (2026-12-26) ---
+    logged = []
+
+    class ListHandler(logging.Handler):
+        def emit(self, record):
+            logged.append(record.getMessage())
+
+    handler = ListHandler()
+    livecam.log.addHandler(handler)
+    try:
+        stats = {"camera": "the-boiz", "quality": "full", "width": 2960, "height": 1668,
+                 "age_s": 3600, "drift": 0.9999, "ahead": 0.42, "waits": 3, "fps": 29.9,
+                 "buffered_ms": 1.25, "events": "glitch,sd_stall", "ua": 'Firefox"\n<x>'}
+        r = app.test_client().post("/api/player-stats", json=stats, headers={"Host": LAN})
+        check("player-stats requires login", r.status_code == 401, r.status_code)
+        livecam._player_stats_last.clear()
+        r = hd_c.post("/api/player-stats", json=dict(stats, camera="not-a-camera"), headers={"Host": LAN})
+        check("player-stats refuses a camera the user can't see", r.status_code == 403, r.status_code)
+        r = hd_c.post("/api/player-stats", data="nope", headers={"Host": LAN, "Content-Type": "application/json"})
+        check("player-stats refuses a body that isn't a JSON object", r.status_code == 400, r.status_code)
+        r = hd_c.post("/api/player-stats", data="x" * 5000,
+                      headers={"Host": LAN, "Content-Type": "application/json"})
+        check("player-stats refuses oversized reports", r.status_code == 413, r.status_code)
+        r = hd_c.post("/api/player-stats", json=stats, headers={"Host": LAN})
+        line = next((l for l in logged if l.startswith("player-stats ")), "")
+        check("player-stats logs one line with the numbers", r.status_code == 200
+              and "camera=the-boiz" in line and "quality=full" in line and "drift=0.9999" in line
+              and "buffered_ms=1.25" in line and "events=glitch,sd_stall" in line, line)
+        check("player-stats strips quotes, newlines and markup from the user agent",
+              '"' not in line.split("ua=", 1)[1][1:-1] and "\n" not in line and "<" not in line, line)
+        r = hd_c.post("/api/player-stats", json=stats, headers={"Host": LAN})
+        check("player-stats is rate-limited per user", r.status_code == 429, r.status_code)
+    finally:
+        livecam.log.removeHandler(handler)
+        livecam._player_stats_last.clear()
 
     print()
     print("ALL PASS" if not failures else "FAILURES: " + ", ".join(failures))

@@ -550,9 +550,13 @@ function watchTilesForStall() {
       if (v.paused) { tileStallState.delete(v); return; } // stopped (overlay open) or never started
       const state = tileStallState.get(v) || { last: -1, stuck: 0, lastAttempt: 0 };
       const t = v.currentTime;
+      // Time going backwards is the same glitch the expanded view watches
+      // for (a broken stream after a blip): reconnect rather than loop.
+      const wentBack = state.last >= 0 && t < state.last - 0.5;
       state.stuck = (t === state.last) ? state.stuck + 1 : 0;
       state.last = t;
-      if (state.stuck >= TILE_STALL_TICKS && Date.now() - state.lastAttempt >= TILE_RECONNECT_MIN_GAP_MS) {
+      if ((state.stuck >= TILE_STALL_TICKS || wentBack)
+          && Date.now() - state.lastAttempt >= TILE_RECONNECT_MIN_GAP_MS) {
         state.stuck = 0;
         state.lastAttempt = Date.now();
         startStream(v, v.dataset.camera, 'sub', false, showTapToPlay);
@@ -636,7 +640,18 @@ function watchUsage(connId) {
 
 function loadOverlay(cam, quality, audio) {
   if (overlayVideo._abandonStream) { overlayVideo._abandonStream(); overlayVideo._abandonStream = null; }
+  abortTrial();
   currentQuality = quality;
+  hdSince = quality === 'full' ? Date.now() : 0;
+  setQualityButtons(quality);
+  const connId = crypto.randomUUID();
+  watchUsage(connId);
+  startStream(overlayVideo, cam, quality, audio,
+              () => say('Tap the video to start playback.'), say, connId);
+  watchForStall();
+}
+
+function setQualityButtons(quality) {
   const onMain = quality === 'full';
   if (qualityMainBtn) {
     qualityMainBtn.classList.toggle('on', onMain);
@@ -646,12 +661,21 @@ function loadOverlay(cam, quality, audio) {
     qualitySecondaryBtn.classList.toggle('on', !onMain);
     qualitySecondaryBtn.setAttribute('aria-pressed', String(!onMain));
   }
-  const connId = crypto.randomUUID();
-  watchUsage(connId);
-  startStream(overlayVideo, cam, quality, audio,
-              () => say('Tap the video to start playback.'), say, connId);
-  watchForStall();
 }
+
+// Honest labels: the server quietly serves SD when every HD slot is taken,
+// so believe the picture, not the request. An HD request that arrives as SD
+// is treated like an automatic drop, so HD is tried again once a slot frees.
+overlayVideo.addEventListener('loadedmetadata', () => {
+  if (currentQuality === 'full' && overlayVideo.videoWidth && overlayVideo.videoWidth < 1280) {
+    currentQuality = 'sub';
+    hdSince = 0;
+    autoDowngraded = true;
+    setQualityButtons('sub');
+    noteEvent('hd_busy');
+    say('HD is busy right now, showing SD. HD comes back by itself when it can.');
+  }
+});
 
 function expand(cam) {
   if (!overlay.hidden) return;
@@ -685,6 +709,7 @@ function expand(cam) {
   overlay.hidden = false;
   say('');
   autoDowngraded = false;
+  hdWaitS = HD_WAIT_MIN_S;
   resetZoom();
   // Muted and audio-free by default. Sound is a separate, explicit act --
   // see the sound button below.
@@ -694,66 +719,335 @@ function expand(cam) {
   history.pushState({ expanded: cam }, '');
 }
 
-// If decoded playback stops advancing while the element believes it is
-// playing, the stream is arriving but not rendering -- a slow client on a
-// 2960x1668 feed, or a link that cannot keep up. Drop to the substream and
-// say so, rather than leaving a frozen frame on screen with no explanation.
+// --- playback health: SD when HD can't keep up, HD back as soon as it can -----
+// One 1-second tick watches the expanded video for four kinds of trouble:
 //
-// A longer stall than that is a different problem: the camera itself is
-// gone (network drop, power cycle), not a bandwidth issue -- in that case
-// dropping quality would never help, so reconnect the same stream instead.
-// loadOverlay() calls back into this function, so a reconnect re-arms a
-// fresh watcher automatically and keeps retrying every STALL_RECONNECT_S
-// for as long as the overlay stays open and the camera stays unreachable.
-const STALL_DOWNGRADE_S = 8;
-const STALL_RECONNECT_S = 20;
-// How long 'sub' has to run stall-free before trying 'full' again. Well
-// clear of STALL_DOWNGRADE_S so a genuinely marginal link settles at 'sub'
-// instead of bouncing between the two every half-minute.
-const AUTO_UPGRADE_STABLE_S = 30;
+//   stall     currentTime stops moving.
+//   stutter   the "smooth, freeze, smooth" pattern: repeated short waits for
+//             data (3+ 'waiting' events or stall episodes within 30s). This is
+//             what a page that has streamed HD for 8-12 hours turns into.
+//   glitch    the picture misbehaves while time still moves: media time going
+//             backwards, or (where requestVideoFrameCallback exists) the clock
+//             advancing with no new frames being shown -- the "flips between
+//             two frames forever" state after a network blip, which the old
+//             currentTime-only check could never see.
+//   overload  more than 15% of frames dropped: the device can't decode HD.
+//
+// What it does about it:
+//   * glitch or stutter at any quality: reconnect at the same quality. A
+//     fresh connection means a fresh buffer and decoder, which is exactly
+//     what reloading the page or toggling full screen used to fix by hand.
+//   * stall/stutter/overload in HD: drop to SD at once (3s, not 8s), then
+//     climb back to HD as soon as it's good again (see HD_WAIT_* below).
+//   * a 20s stall: the camera itself is gone; keep reconnecting.
+const STALL_DOWNGRADE_S = 3;        // HD stuck this long -> SD
+const STALL_RECONNECT_S = 20;       // stuck this long at any quality -> reconnect
+const START_GRACE_S = 12;           // a new stream gets this long to start playing
+const STUTTER_WINDOW_MS = 30000;
+const STUTTER_EVENTS = 3;
+const OVERLOAD_RATIO = 0.15;
+const RECONNECT_MIN_GAP_MS = 30000; // never reconnect for stutter more often
+// Back to HD: after an automatic drop, wait this long with SD clean and the
+// server saying HD is available, then try HD invisibly (trialHd). Each time
+// HD fails again within HD_FAIL_WINDOW_MS of coming back, the wait doubles
+// (10 -> 20 -> 40 -> 60s cap). HD_GOOD_RESET_MS of clean HD resets it to 10s.
+const HD_WAIT_MIN_S = 10;
+const HD_WAIT_MAX_S = 60;
+const HD_FAIL_WINDOW_MS = 60000;
+const HD_GOOD_RESET_MS = 5 * 60000;
+const HD_POLL_MIN_GAP_MS = 5000;
+const STATS_EVERY_MS = 60000;
+const HAS_RVFC = 'requestVideoFrameCallback' in HTMLVideoElement.prototype;
 
+let hdWaitS = HD_WAIT_MIN_S;
+let hdSince = 0;              // when the current HD stream started (0 = not HD)
+let lastReconnectAt = 0;
+let pageReconnects = 0;
+let pendingEvents = [];       // codes for the next telemetry report
+let health = null;            // per-stream state, reset by loadOverlay()
 let stallTimer = null;
+
+function newHealth() {
+  return {
+    startedAt: Date.now(), started: false, last: -1, stuck: 0, cleanS: 0,
+    waits: [], stallEpisodes: [], totalWaits: 0, totalStalls: 0,
+    frames: 0, framesAtLastTick: 0, framelessTicks: 0, lastMediaTime: -1, mediaBack: [],
+    q0: null, overloadHits: 0, ahead: null, bufferedMs: null,
+    mediaAt0: null, wallAt0: null, framesAtReport: 0, reportAt: Date.now(),
+    lastHdPoll: 0,
+  };
+}
+
+function noteEvent(code) {
+  if (pendingEvents.length < 20) pendingEvents.push(code);
+}
+
+overlayVideo.addEventListener('waiting', () => {
+  if (!health || !health.started) return;
+  health.waits.push(Date.now());
+  health.totalWaits++;
+});
+overlayVideo.addEventListener('playing', () => {
+  if (health && !health.started) {
+    health.started = true;
+    health.mediaAt0 = overlayVideo.currentTime;
+    health.wallAt0 = Date.now();
+  }
+});
+if (HAS_RVFC) {
+  const onFrame = (now, meta) => {
+    if (health) {
+      health.frames++;
+      if (health.lastMediaTime >= 0 && meta.mediaTime < health.lastMediaTime - 0.05) {
+        health.mediaBack.push(Date.now());
+      }
+      health.lastMediaTime = meta.mediaTime;
+    }
+    overlayVideo.requestVideoFrameCallback(onFrame);
+  };
+  overlayVideo.requestVideoFrameCallback(onFrame);
+}
+
+// Reconnect at `quality`, for `why` (a telemetry code). Glitches and stutter
+// get a fresh connection; repeated HD trouble shortly after coming back
+// counts as HD failing again.
+function reconnect(quality, why, message) {
+  lastReconnectAt = Date.now();
+  pageReconnects++;
+  noteEvent(why);
+  say(message);
+  loadOverlay(current, quality, soundOn);
+}
+
+function hdFailed() {
+  if (hdSince && Date.now() - hdSince < HD_FAIL_WINDOW_MS) {
+    hdWaitS = Math.min(hdWaitS * 2, HD_WAIT_MAX_S);
+  }
+}
+
+function dropToSd(why) {
+  hdFailed();
+  autoDowngraded = true;
+  noteEvent('sd_' + why);
+  reconnect('sub', 'drop', 'Connection weak, showing SD. HD comes back by itself when it can.');
+}
+
+function recent(list, windowMs) {
+  const cutoff = Date.now() - windowMs;
+  while (list.length && list[0] < cutoff) list.shift();
+  return list.length;
+}
+
 function watchForStall() {
   clearInterval(stallTimer);
-  let last = -1, stuck = 0, healthy = 0;
+  health = newHealth();
+  let ticks = 0;
   stallTimer = setInterval(() => {
-    if (overlay.hidden || overlayVideo.paused) return;
+    if (overlay.hidden || overlayVideo.paused || !health) return;
+    const h = health;
+    ticks++;
     const t = overlayVideo.currentTime;
-    const wasStuck = stuck > 0;
-    stuck = (t === last) ? stuck + 1 : 0;
-    last = t;
-    if (stuck >= STALL_DOWNGRADE_S && currentQuality === 'full') {
-      clearInterval(stallTimer);
-      autoDowngraded = true;
-      say('HD was not keeping up here, so this dropped to SD.');
-      loadOverlay(current, 'sub', false);
-    } else if (stuck >= STALL_RECONNECT_S) {
-      clearInterval(stallTimer);
-      say('Camera feed dropped -- reconnecting…');
-      loadOverlay(current, currentQuality, soundOn);
-    } else if (stuck > 0) {
-      // Live from the first missed second, not just at the thresholds above
-      // -- so a stall reads as "still stuck" the whole time it lasts,
-      // rather than silence until one of those two actions fires.
-      healthy = 0;
-      say(`No new video for ${stuck}s…`);
-    } else {
-      healthy++;
-      if (autoDowngraded && currentQuality === 'sub' && healthy >= AUTO_UPGRADE_STABLE_S) {
-        clearInterval(stallTimer);
-        autoDowngraded = false;
-        say('Trying HD again…');
-        loadOverlay(current, 'full', soundOn);
-      } else if (wasStuck) {
-        say('');
+    const progressed = t !== h.last;
+    const wentBack = h.last >= 0 && t < h.last - 0.5;
+    if (progressed) h.started = h.started || t > 0;
+    h.stuck = progressed ? 0 : h.stuck + 1;
+    if (h.stuck === 2) { h.stallEpisodes.push(Date.now()); h.totalStalls++; }
+    h.last = t;
+
+    if (!h.started) {
+      // Still connecting. startStream() reports its own progress; only step
+      // in if it plainly isn't going to start.
+      if ((Date.now() - h.startedAt) / 1000 >= START_GRACE_S) {
+        if (currentQuality === 'full') dropToSd('nostart');
+        else reconnect('sub', 'nostart', 'Camera feed not starting -- reconnecting…');
+      }
+      return;
+    }
+
+    // Glitch: time going backwards, or frames that stopped being shown while
+    // the clock runs on.
+    if (HAS_RVFC) {
+      h.framelessTicks = (progressed && h.frames === h.framesAtLastTick) ? h.framelessTicks + 1 : 0;
+      h.framesAtLastTick = h.frames;
+    }
+    if (wentBack || recent(h.mediaBack, 5000) >= 2 || h.framelessTicks >= 4) {
+      if (currentQuality === 'full' && Date.now() - lastReconnectAt < 2 * 60000) {
+        dropToSd('glitch');
+      } else {
+        reconnect(currentQuality, 'glitch', 'Video glitched -- reconnecting…');
+      }
+      return;
+    }
+
+    // Every 5s: dropped frames and how far ahead the browser has buffered.
+    // video.buffered is read only here, never every tick: if the browser's
+    // own bookkeeping is what slows down over long sessions, polling it
+    // constantly would make that worse (its cost is reported as buffered_ms).
+    if (ticks % 5 === 0) {
+      const b0 = performance.now();
+      const buf = overlayVideo.buffered;
+      h.ahead = buf.length ? buf.end(buf.length - 1) - t : 0;
+      h.bufferedMs = performance.now() - b0;
+      if (overlayVideo.getVideoPlaybackQuality) {
+        const q = overlayVideo.getVideoPlaybackQuality();
+        if (h.q0) {
+          const total = q.totalVideoFrames - h.q0.totalVideoFrames;
+          const dropped = q.droppedVideoFrames - h.q0.droppedVideoFrames;
+          h.overloadHits = (total > 30 && dropped / total > OVERLOAD_RATIO) ? h.overloadHits + 1 : 0;
+        }
+        h.q0 = { totalVideoFrames: q.totalVideoFrames, droppedVideoFrames: q.droppedVideoFrames };
       }
     }
+
+    const stutter = recent(h.waits, STUTTER_WINDOW_MS) >= STUTTER_EVENTS
+                 || recent(h.stallEpisodes, STUTTER_WINDOW_MS) >= STUTTER_EVENTS;
+    const overload = h.overloadHits >= 2;
+
+    if (currentQuality === 'full') {
+      if (h.stuck >= STALL_DOWNGRADE_S) { dropToSd('stall'); return; }
+      if (stutter) { dropToSd('stutter'); return; }
+      if (overload) { dropToSd('overload'); return; }
+      if (hdSince && Date.now() - hdSince >= HD_GOOD_RESET_MS) hdWaitS = HD_WAIT_MIN_S;
+    } else {
+      if (h.stuck >= STALL_RECONNECT_S) {
+        reconnect('sub', 'stall', 'Camera feed dropped -- reconnecting…'); return;
+      }
+      if (stutter && Date.now() - lastReconnectAt >= RECONNECT_MIN_GAP_MS) {
+        reconnect('sub', 'stutter', 'Video stuttering -- reconnecting…'); return;
+      }
+    }
+
+    if (h.stuck > 0) {
+      h.cleanS = 0;
+      if (h.stuck >= 2) say(`No new video for ${h.stuck}s…`);
+      return;
+    }
+    if (recent(h.waits, 5000) === 0) h.cleanS++; else h.cleanS = 0;
+    if (h.cleanS === 3) say('');
+
+    // Back to HD after an automatic drop: SD clean for hdWaitS seconds, then
+    // ask the server, then try HD where the viewer can't see it.
+    if (autoDowngraded && currentQuality === 'sub' && !trial && h.cleanS >= hdWaitS
+        && Date.now() - h.lastHdPoll >= HD_POLL_MIN_GAP_MS) {
+      h.lastHdPoll = Date.now();
+      tryHdAgain();
+    }
+
+    if (Date.now() - h.reportAt >= STATS_EVERY_MS) sendStats();
   }, 1000);
+}
+
+async function tryHdAgain() {
+  const cam = current;
+  try {
+    const r = await fetch(`/api/hd-ready?camera=${encodeURIComponent(cam)}`);
+    if (!r.ok) return;
+    const info = await r.json();
+    if (!info.ready) { noteEvent('hd_not_ready'); return; }
+  } catch (e) { return; }
+  if (cam !== current || currentQuality !== 'sub' || !autoDowngraded || trial) return;
+  trialHd(cam, ok => {
+    if (cam !== current || overlay.hidden) return;
+    if (ok && autoDowngraded && currentQuality === 'sub') {
+      autoDowngraded = false;
+      noteEvent('hd_back');
+      say('HD is back.');
+      setTimeout(() => { if (currentQuality === 'full') say(''); }, 3000);
+      loadOverlay(cam, 'full', soundOn);
+    } else if (!ok) {
+      noteEvent('hd_trial_failed');
+      hdWaitS = Math.min(hdWaitS * 2, HD_WAIT_MAX_S);
+      if (health) health.cleanS = 0;
+    }
+  });
+}
+
+// --- invisible HD trial ---------------------------------------------------------
+// HD is tried in a hidden, muted, video-only player first. Only if it plays
+// cleanly -- time advancing at real speed, no waiting, a genuinely HD picture
+// (the server serves SD when its HD slots are full) -- does the visible
+// player switch. A failed try costs a few seconds of extra download and
+// nothing on screen.
+const trialVideo = document.createElement('video');
+trialVideo.muted = true;
+trialVideo.playsInline = true;
+trialVideo.setAttribute('aria-hidden', 'true');
+trialVideo.style.cssText = 'position:fixed;left:-10px;top:-10px;width:2px;height:2px;opacity:0;pointer-events:none;';
+document.body.appendChild(trialVideo);
+let trial = null;
+
+function abortTrial() {
+  if (trial) trial(false, true);
+}
+
+function trialHd(cam, done) {
+  const v = trialVideo;
+  const t0 = Date.now();
+  let startT = null, startAt = 0, waits = 0, timer = null;
+  const onWait = () => { if (startT !== null) waits++; };
+  const finish = (ok, silent) => {
+    if (trial !== finish) return;
+    trial = null;
+    clearInterval(timer);
+    v.removeEventListener('waiting', onWait);
+    stopVideo(v);
+    if (!silent) done(ok);
+  };
+  trial = finish;
+  v.addEventListener('waiting', onWait);
+  v.src = urlFor(cam, 'full', false, transport, null);
+  const p = v.play();
+  if (p && typeof p.catch === 'function') p.catch(() => finish(false));
+  timer = setInterval(() => {
+    if (cam !== current || overlay.hidden) { finish(false, true); return; }
+    if (startT === null && v.currentTime > 0) { startT = v.currentTime; startAt = Date.now(); }
+    if (startT !== null && Date.now() - startAt >= 3500) {
+      const advanced = v.currentTime - startT;
+      finish(advanced >= 2.8 && waits === 0 && v.videoWidth >= 1280);
+    } else if (Date.now() - t0 > 12000) {
+      finish(false);
+    }
+  }, 250);
+}
+
+// --- telemetry --------------------------------------------------------------------
+// About once a minute while watching: one line in livecam's log (and so in
+// Loki), to see whether long sessions drain their buffer or slow down.
+function sendStats() {
+  const h = health;
+  if (!h || !current) return;
+  const now = Date.now();
+  const t = overlayVideo.currentTime;
+  const wall = h.wallAt0 ? (now - h.wallAt0) / 1000 : 0;
+  const q = overlayVideo.getVideoPlaybackQuality ? overlayVideo.getVideoPlaybackQuality() : null;
+  const body = {
+    camera: current, quality: currentQuality,
+    width: overlayVideo.videoWidth, height: overlayVideo.videoHeight,
+    age_s: Math.round((now - h.startedAt) / 1000),
+    drift: wall > 30 && h.mediaAt0 !== null ? (t - h.mediaAt0) / wall : undefined,
+    ahead: h.ahead === null ? undefined : h.ahead,
+    waits: h.totalWaits, stalls: h.totalStalls,
+    dropped: q ? q.droppedVideoFrames : undefined,
+    frames: q ? q.totalVideoFrames : undefined,
+    fps: HAS_RVFC ? (h.frames - h.framesAtReport) / ((now - h.reportAt) / 1000) : undefined,
+    buffered_ms: h.bufferedMs === null ? undefined : h.bufferedMs,
+    reconnects: pageReconnects, hd_wait_s: hdWaitS,
+    events: pendingEvents.join(','),
+    ua: navigator.userAgent,
+  };
+  h.reportAt = now;
+  h.framesAtReport = h.frames;
+  pendingEvents = [];
+  fetch('/api/player-stats', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  }).catch(() => {});
 }
 
 function collapse() {
   if (overlay.hidden) return;
   clearInterval(stallTimer); stallTimer = null;
+  abortTrial();
+  health = null;
   clearInterval(usagePollTimer); usagePollTimer = null;
   if (overlayRateEl) overlayRateEl.textContent = '—';
   if (overlayTotalEl) overlayTotalEl.textContent = '—';
@@ -782,6 +1076,7 @@ function collapse() {
 if (qualityMainBtn) {
   qualityMainBtn.addEventListener('click', () => {
     autoDowngraded = false;
+    hdWaitS = HD_WAIT_MIN_S;
     preferredQuality = 'full';
     if (current && currentQuality !== 'full') loadOverlay(current, 'full', soundOn);
   });
@@ -1427,6 +1722,7 @@ function suspendForBackground() {
     suspended = { camera: current, quality: currentQuality, sound: soundOn };
     clearInterval(stallTimer); stallTimer = null;
     clearInterval(usagePollTimer); usagePollTimer = null;
+    abortTrial();
     stopVideo(overlayVideo);
     ptzStopActive();
   } else {

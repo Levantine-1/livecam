@@ -1147,6 +1147,137 @@ def stream_usage():
 
 
 # --------------------------------------------------------------------------
+# HD readiness: may the expanded view climb back from SD to HD?
+#
+# The player drops to SD when HD stops keeping up, then tries HD again after
+# a short, growing wait (10s, 20s, 40s, capped at 60s -- see the player's
+# health monitor in index.html). Before each try it asks here, so it doesn't
+# try while the camera's own HD feed is the thing that's broken: go2rtc keeps
+# a running byte count for the camera's RTSP producer (Frigate keeps that feed
+# open around the clock for recording), and a feed that has stopped growing
+# means trying HD would only fail again. It also checks that a full-quality
+# slot is free, because the stream route silently serves SD when they're all
+# taken.
+HD_READY_MIN_BPS = 1_000_000     # the HD feed normally arrives at ~7 Mbps
+HD_SAMPLE_CACHE_S = 2.0          # several viewers polling share one go2rtc call
+HD_SAMPLE_STALE_S = 30.0         # older than this: take a fresh pair of samples
+_hd_samples = {}                 # camera -> {"t", "bytes", "rate"}
+_hd_lock = threading.Lock()
+
+
+def _hd_producer_bytes(camera):
+    """Total bytes go2rtc has received from the camera's HD source, or None."""
+    try:
+        r = requests.get(f"{GO2RTC_URL}/api/streams", params={"src": camera}, timeout=3)
+        r.raise_for_status()
+        producers = (r.json() or {}).get("producers") or []
+    except Exception as e:
+        log.warning("hd-ready: go2rtc status for %s failed: %s", camera, e)
+        return None
+    received = [int(p.get("bytes_recv") or 0) for p in producers if isinstance(p, dict)]
+    return sum(received) if any(received) else None
+
+
+def hd_source_bps(camera):
+    """Bits per second currently arriving from the camera's HD feed, or None
+    when it can't be told (go2rtc unreachable, or the feed isn't connected)."""
+    now = time.time()
+    with _hd_lock:
+        prev = _hd_samples.get(camera)
+        if prev and prev["rate"] is not None and now - prev["t"] < HD_SAMPLE_CACHE_S:
+            return prev["rate"]
+    total = _hd_producer_bytes(camera)
+    if total is None:
+        with _hd_lock:
+            _hd_samples.pop(camera, None)
+        return None
+    if not prev or now - prev["t"] > HD_SAMPLE_STALE_S or total < prev["bytes"]:
+        # No usable earlier sample (first ask, long gap, or go2rtc restarted
+        # the producer): take a second one a moment later.
+        time.sleep(1.0)
+        later = _hd_producer_bytes(camera)
+        if later is None or later < total:
+            return None
+        prev, total, now = {"t": now, "bytes": total}, later, time.time()
+    rate = (total - prev["bytes"]) * 8 / max(now - prev["t"], 0.001)
+    with _hd_lock:
+        _hd_samples[camera] = {"t": now, "bytes": total, "rate": rate}
+    return rate
+
+
+@app.route("/api/hd-ready")
+@login_required
+def hd_ready():
+    camera = request.args.get("camera", "")
+    allowed_cameras, _, _, _ = check_permission(current_user(), load_permissions())
+    if camera not in allowed_cameras:
+        abort(403)
+    with _sessions_lock:
+        slots_free = max(MAX_FULL_QUALITY_SESSIONS - len(_full_streams), 0)
+    rate = hd_source_bps(camera)
+    if rate is None:
+        ready, reason = False, "camera HD feed not reporting"
+    elif rate < HD_READY_MIN_BPS:
+        ready, reason = False, "camera HD feed stalled"
+    elif slots_free == 0:
+        ready, reason = False, "all HD slots in use"
+    else:
+        ready, reason = True, ""
+    return jsonify({"ready": ready, "reason": reason, "slots_free": slots_free,
+                    "source_mbps": None if rate is None else round(rate / 1e6, 2)})
+
+
+# --------------------------------------------------------------------------
+# Player telemetry: the expanded view reports how playback is going about
+# once a minute, and each report becomes one log line, so it lands in Loki
+# ({container="livecam"} |= "player-stats"). Added to find out why a page
+# that streams HD for 8-12 hours turns sluggish (smooth, freeze, smooth)
+# until it's reloaded: the numbers show whether the browser's buffer drains
+# over time (camera clock drift) or the browser itself slows down with
+# stream age. Logged only; nothing here changes what anyone can watch.
+PLAYER_STATS_MAX_BYTES = 4096
+PLAYER_STATS_MIN_GAP_S = 15
+_PLAYER_STATS_NUMBERS = (
+    "width", "height", "age_s", "drift", "ahead", "waits", "stalls", "dropped",
+    "frames", "fps", "buffered_ms", "reconnects", "hd_wait_s",
+)
+_player_stats_last = {}          # user -> last report time
+_player_stats_lock = threading.Lock()
+
+
+@app.route("/api/player-stats", methods=["POST"])
+@login_required
+def player_stats():
+    if (request.content_length or 0) > PLAYER_STATS_MAX_BYTES:
+        abort(413)
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        abort(400)
+    user = current_user()
+    camera = str(body.get("camera", ""))
+    allowed_cameras, _, _, _ = check_permission(user, load_permissions())
+    if camera not in allowed_cameras:
+        abort(403)
+    now = time.time()
+    with _player_stats_lock:
+        if now - _player_stats_last.get(user, 0) < PLAYER_STATS_MIN_GAP_S:
+            return jsonify({"ok": False}), 429
+        _player_stats_last[user] = now
+    fields = [f"user={user}", f"camera={camera}",
+              f"quality={'full' if body.get('quality') == 'full' else 'sub'}"]
+    for name in _PLAYER_STATS_NUMBERS:
+        value = body.get(name)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and abs(value) < 1e9:
+            fields.append(f"{name}={round(float(value), 4):g}")
+    events = re.sub(r"[^a-z0-9_,]", "", str(body.get("events", "")).lower())[:120]
+    if events:
+        fields.append(f"events={events}")
+    ua = re.sub(r"[^A-Za-z0-9 ./;:()_-]", "", str(body.get("ua", "")))[:120]
+    log.info("player-stats %s ua=\"%s\"", " ".join(fields), ua)
+    return jsonify({"ok": True})
+
+
+# --------------------------------------------------------------------------
 # HLS, for Safari and every browser on iOS
 #
 # The fragmented-MP4 path this app was built on does not work on iOS at all

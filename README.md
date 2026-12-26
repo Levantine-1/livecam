@@ -147,6 +147,38 @@ requests (the iOS path) are refused once the page's heartbeat lapses, the
 same rule the MP4 path applies per chunk -- before this, iOS's native player
 kept fetching on its own while the phone was locked.
 
+## Playback health (HD/SD and recovery)
+
+The expanded view checks its own playback every second (`watchForStall()` in
+`templates/index.html`):
+
+- **Stall:** the video stops advancing.
+- **Stutter:** repeated short freezes, or 3+ waits within 30s. This is how a
+  page that has streamed for many hours used to degrade.
+- **Glitch:** time going backwards, or the clock running while no new frames
+  are shown. This is the "flips between two frames forever" state that
+  followed camera blips, which an only-checks-for-a-stall watchdog never saw.
+- **Overload:** more than 15% of frames dropped.
+
+A glitch or stutter reconnects at the same quality. HD trouble drops to SD
+within 3s.
+
+After an automatic drop, HD comes back by itself. Once SD has been clean for
+10s and `/api/hd-ready` says the camera's HD feed is flowing and an HD slot is
+free, HD is tried in a hidden, muted player. The visible player switches only
+if that trial plays cleanly, so failed tries are never seen. Each time HD fails
+again within a minute, the wait doubles (10, 20, 40, then a 60s cap). Five clean
+minutes of HD reset it. Picking SD by hand keeps SD.
+
+The expanded view also reports playback numbers about once a minute to
+`/api/player-stats`, one log line each:
+
+    {container="livecam"} |= "player-stats"
+
+The numbers are quality, buffer ahead, waits, dropped frames, presented fps, the
+cost of reading `video.buffered`, and media-vs-wall-clock drift. That's the data
+for diagnosing long-session problems.
+
 ## Egress counter
 
 Bytes served **via the public hostname only** are counted and shown against
