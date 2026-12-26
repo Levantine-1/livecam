@@ -1239,7 +1239,7 @@ PLAYER_STATS_MAX_BYTES = 4096
 PLAYER_STATS_MIN_GAP_S = 15
 _PLAYER_STATS_NUMBERS = (
     "width", "height", "age_s", "drift", "ahead", "waits", "stalls", "dropped",
-    "frames", "fps", "buffered_ms", "reconnects", "hd_wait_s",
+    "frames", "fps", "buffered_ms", "reconnects", "hd_wait_s", "rate", "cushion_fixes",
 )
 _player_stats_last = {}          # user -> last report time
 _player_stats_lock = threading.Lock()

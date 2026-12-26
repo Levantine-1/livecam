@@ -1470,6 +1470,13 @@ def main():
         check("collapsing the view abandons an HD trial in progress",
               "abortTrial()" in js[js.index("function collapse("):js.index("// --- quality")])
         check("the player sends telemetry to /api/player-stats", "/api/player-stats" in js)
+        # The 8-12h stutter: the camera clock runs ~16 ppm slow, draining the
+        # live buffer. A low cushion is rebuilt by playing slightly slower,
+        # and every (re)connect starts back at normal speed.
+        check("a low buffer cushion is rebuilt by slowing playback slightly",
+              "overlayVideo.playbackRate = CUSHION_RATE" in js and "CUSHION_RATE = 0.97" in js)
+        check("every (re)connect resets playback speed",
+              "overlayVideo.playbackRate = 1;" in js[js.index("function loadOverlay("):js.index("function setQualityButtons(")])
         # A quality button the viewer clicks themselves must not be treated
         # as something to second-guess later.
         for handler_name in ("qualityMainBtn", "qualitySecondaryBtn"):

@@ -643,6 +643,7 @@ function loadOverlay(cam, quality, audio) {
   abortTrial();
   currentQuality = quality;
   hdSince = quality === 'full' ? Date.now() : 0;
+  overlayVideo.playbackRate = 1;
   setQualityButtons(quality);
   const connId = crypto.randomUUID();
   watchUsage(connId);
@@ -757,6 +758,17 @@ const HD_FAIL_WINDOW_MS = 60000;
 const HD_GOOD_RESET_MS = 5 * 60000;
 const HD_POLL_MIN_GAP_MS = 5000;
 const STATS_EVERY_MS = 60000;
+// Keep a small cushion of buffered video. The baby cam's clock runs ~16 ppm
+// slow (measured 2026-12-26 over 30 min, raw feed and restream alike), so a
+// live stream's buffer shrinks ~0.06s an hour. A stream only starts with
+// whatever go2rtc sends at connect (0-2s: the camera's keyframe interval is
+// 2s), so after 8-12 hours there is nothing left and every hiccup becomes a
+// freeze: the "smooth, freeze, smooth" pattern. Playing at 97% for a few
+// seconds when the cushion runs low rebuilds it; muted, it's unnoticeable,
+// and Firefox/Chrome keep audio pitch when sound is on.
+const CUSHION_LOW_S = 0.3;
+const CUSHION_OK_S = 0.9;
+const CUSHION_RATE = 0.97;
 const HAS_RVFC = 'requestVideoFrameCallback' in HTMLVideoElement.prototype;
 
 let hdWaitS = HD_WAIT_MIN_S;
@@ -888,6 +900,14 @@ function watchForStall() {
       const buf = overlayVideo.buffered;
       h.ahead = buf.length ? buf.end(buf.length - 1) - t : 0;
       h.bufferedMs = performance.now() - b0;
+      h.lowAhead = h.ahead < CUSHION_LOW_S ? (h.lowAhead || 0) + 1 : 0;
+      if (overlayVideo.playbackRate === 1 && h.lowAhead >= 2) {
+        overlayVideo.playbackRate = CUSHION_RATE;
+        h.cushionFixes = (h.cushionFixes || 0) + 1;
+        noteEvent('cushion');
+      } else if (overlayVideo.playbackRate !== 1 && h.ahead >= CUSHION_OK_S) {
+        overlayVideo.playbackRate = 1;
+      }
       if (overlayVideo.getVideoPlaybackQuality) {
         const q = overlayVideo.getVideoPlaybackQuality();
         if (h.q0) {
@@ -1032,6 +1052,7 @@ function sendStats() {
     fps: HAS_RVFC ? (h.frames - h.framesAtReport) / ((now - h.reportAt) / 1000) : undefined,
     buffered_ms: h.bufferedMs === null ? undefined : h.bufferedMs,
     reconnects: pageReconnects, hd_wait_s: hdWaitS,
+    rate: overlayVideo.playbackRate, cushion_fixes: h.cushionFixes || 0,
     events: pendingEvents.join(','),
     ua: navigator.userAgent,
   };
