@@ -114,11 +114,18 @@
 <body>
 <header>
   <h1>livecam</h1>
+  {% if home_viewer %}
+  <!-- No sign-in needed on the home network: live video only. -->
+  <span class="who">watching on the home network</span>
+  <span class="spacer"></span>
+  <a href="{{ url_for('login') }}">sign in for sound &amp; more</a>
+  {% else %}
   <span class="who">{{ username }}</span>
   <span class="spacer"></span>
   {% if audit_allowed %}<a href="/audit">audit log</a>{% endif %}
   {% if recordings_allowed %}<a href="/frigate/">recordings &amp; timeline &rarr;</a>{% endif %}
   <a href="{{ url_for('logout') }}">sign out</a>
+  {% endif %}
 </header>
 
 <!-- The account's real month-to-date AWS egress (every site, uploads

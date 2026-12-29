@@ -51,3 +51,10 @@ bob:
   time_window:
     start: "08:00:00"
     end: "20:00:00"
+
+# Optional: watching on the home network without signing in. Live video
+# only -- audio, PTZ, talk, recordings and audit stay behind a sign-in
+# whatever is written here. Only requests through the home proxy
+# (X-Homelab-Route: home) qualify. Remove this entry to turn it off.
+_home_viewer:
+  cameras: all     # every camera any account above can see, or a list

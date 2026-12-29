@@ -82,6 +82,20 @@ password:
 python3 -c "from werkzeug.security import generate_password_hash as h; import getpass; print(h(getpass.getpass()))"
 ```
 
+**Watching at home without signing in.** On the home network, anyone can
+open livecam and watch the live video without an account: the built-in
+`home-network` viewer. It gets video only (no audio, PTZ, talk, soundboard,
+recordings or audit page) and only on requests the home proxy vouched for
+(`X-Homelab-Route: home`, set by `service`'s nginx and overwritten with
+`external` on the AWS route, so a visitor can't fake it). "Sign in for sound
+& more" on the page switches to the person's own account. It is configured
+by a reserved entry in `permissions.yml`; delete the entry to turn it off:
+
+```yaml
+_home_viewer:
+  cameras: all     # every camera any account can see, or a list of names
+```
+
 ## One address, two routes
 
 `livecam.levantine.io` works everywhere. Outside the house, public DNS

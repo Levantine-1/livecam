@@ -701,7 +701,65 @@ def user_entries(permissions):
         name: entry
         for name, entry in permissions.items()
         if isinstance(name, str) and not name.startswith("_") and isinstance(entry, dict)
+        and name != HOME_VIEWER
     }
+
+
+# --------------------------------------------------------------------------
+# The home-network viewer
+# --------------------------------------------------------------------------
+# On the home network anyone may watch the live video without signing in
+# (the owner's choice, 2026-12-29). That viewer is this built-in identity:
+# video only -- no audio, PTZ, talk, soundboard, recordings or audit -- and
+# only on requests the home proxy vouched for (is_public_request() is False:
+# service's nginx sets X-Homelab-Route: home and overwrites anything the
+# client sent; the AWS route never sets it). Signing in still gives a person
+# their own grants. Configured by a reserved entry in permissions.yml:
+#
+#   _home_viewer:
+#     cameras: all        # or a list of camera names
+#
+# No `_home_viewer` entry = no home viewer at all (the kill switch).
+HOME_VIEWER = "home-network"
+HOME_VIEWER_KEY = "_home_viewer"
+
+
+def home_viewer_grants(permissions):
+    """The cameras the home viewer may watch (empty set = viewer off)."""
+    entry = permissions.get(HOME_VIEWER_KEY)
+    if not isinstance(entry, dict):
+        return set()
+    cameras = entry.get("cameras", [])
+    if cameras == "all":
+        # Every camera any account can see: a list kept in one place.
+        return {c for e in user_entries(permissions).values()
+                for c in (e.get("cameras") or []) if isinstance(c, str)}
+    return {c for c in (cameras or []) if isinstance(c, str)}
+
+
+def viewer():
+    """Who is watching: the signed-in user, else the home-network viewer
+    (home requests only, and only while it's configured), else None."""
+    user = current_user()
+    if user:
+        return user
+    if getattr(g, "session_terminated", False) or is_public_request():
+        return None
+    if home_viewer_grants(load_permissions()):
+        return HOME_VIEWER
+    return None
+
+
+def viewer_or_login(view):
+    """login_required, but the home-network viewer may pass too. Only for
+    the read-only live video routes."""
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        if viewer():
+            return view(*args, **kwargs)
+        return login_required(view)(*args, **kwargs)
+
+    return wrapped
 
 
 def _client_ip():
@@ -897,6 +955,9 @@ def check_permission(username, permissions, now=None):
     at a camera) off mid-session.
     """
     now = now or datetime.now()
+    if username == HOME_VIEWER:
+        # Video only, whatever the entry says: no audio, PTZ or talk.
+        return home_viewer_grants(permissions), set(), set(), set()
     user_perms = user_entries(permissions).get(username)
     if not user_perms:
         return set(), set(), set(), set()
@@ -966,7 +1027,7 @@ def resolve_stream_name(camera, audio_allowed, quality, want_audio=False):
 
 
 @app.route("/api/heartbeat", methods=["POST"])
-@login_required
+@viewer_or_login
 def heartbeat():
     """Keeps a live session alive; stops being called when the viewer goes away."""
     body = request.json if request.is_json else {}
@@ -976,7 +1037,7 @@ def heartbeat():
     now = time.time()
     with _sessions_lock:
         entry = _live_sessions.get(token)
-        alive = (bool(entry) and entry["user"] == current_user()
+        alive = (bool(entry) and entry["user"] == viewer()
                  and now - entry["seen"] <= entry.get("timeout", HEARTBEAT_TIMEOUT_SECONDS))
         if alive:
             gap = now - entry["seen"]
@@ -992,7 +1053,7 @@ def heartbeat():
         # of full screen.
         return jsonify({"ok": False}), 410
     watching = bool(body.get("watching"))
-    if watching and not is_public_request():
+    if watching and not is_public_request() and current_user():
         # LAN only: a screen showing a camera at home stays logged in for as
         # long as it is actually playing. Rewriting login_at re-signs the
         # cookie on this response, sliding the 24h window. Never on the
@@ -1016,7 +1077,7 @@ def _mint_token(username):
 
 
 @app.route("/api/token", methods=["POST"])
-@login_required
+@viewer_or_login
 def renew_token():
     """Replace a token the server no longer knows, without reloading the page.
 
@@ -1028,7 +1089,7 @@ def renew_token():
     old = body.get("old") or ""
     if old in _terminated_tokens:
         return jsonify({"terminated": True}), 403
-    username = current_user()
+    username = viewer()
     token = _mint_token(username)
     if not (old and audit_move(old, token, username)):
         audit_start(token, username, session.get("sid"))
@@ -1037,7 +1098,7 @@ def renew_token():
 
 
 @app.route("/api/usage")
-@login_required
+@viewer_or_login
 def usage():
     """Current month's public egress, for the dashboard meter to poll."""
     used = egress_this_month()
@@ -1055,7 +1116,7 @@ def usage():
 
 
 @app.route("/api/stream-usage")
-@login_required
+@viewer_or_login
 def stream_usage():
     """Bytes sent so far for one overlay connection, for its live rate/total
     display. An unrecognised or missing id -- already ended, never existed,
@@ -1125,10 +1186,10 @@ def hd_source_bps(camera):
 
 
 @app.route("/api/hd-ready")
-@login_required
+@viewer_or_login
 def hd_ready():
     camera = request.args.get("camera", "")
-    allowed_cameras, _, _, _ = check_permission(current_user(), load_permissions())
+    allowed_cameras, _, _, _ = check_permission(viewer(), load_permissions())
     if camera not in allowed_cameras:
         abort(403)
     with _sessions_lock:
@@ -1165,23 +1226,25 @@ _player_stats_lock = threading.Lock()
 
 
 @app.route("/api/player-stats", methods=["POST"])
-@login_required
+@viewer_or_login
 def player_stats():
     if (request.content_length or 0) > PLAYER_STATS_MAX_BYTES:
         abort(413)
     body = request.get_json(silent=True)
     if not isinstance(body, dict):
         abort(400)
-    user = current_user()
+    user = viewer()
     camera = str(body.get("camera", ""))
     allowed_cameras, _, _, _ = check_permission(user, load_permissions())
     if camera not in allowed_cameras:
         abort(403)
     now = time.time()
+    # The home viewer is many devices under one name: limit each device.
+    rate_key = f"{user}@{_client_ip()}" if user == HOME_VIEWER else user
     with _player_stats_lock:
-        if now - _player_stats_last.get(user, 0) < PLAYER_STATS_MIN_GAP_S:
+        if now - _player_stats_last.get(rate_key, 0) < PLAYER_STATS_MIN_GAP_S:
             return jsonify({"ok": False}), 429
-        _player_stats_last[user] = now
+        _player_stats_last[rate_key] = now
     fields = [f"user={user}", f"camera={camera}",
               f"quality={'full' if body.get('quality') == 'full' else 'sub'}"]
     for name in _PLAYER_STATS_NUMBERS:
@@ -1270,7 +1333,7 @@ def _authorise_hls(session_id):
         abort(403)
     with _hls_lock:
         entry = _hls_sessions.get(session_id)
-        if not entry or entry["user"] != current_user():
+        if not entry or entry["user"] != viewer():
             abort(403)
         entry["seen"] = time.time()
         camera, metered, token = entry["camera"], entry["metered"], entry.get("token")
@@ -1287,14 +1350,14 @@ def _authorise_hls(session_id):
     if not alive:
         abort(403)
 
-    allowed, _, _, _ = check_permission(current_user(), load_permissions())
+    allowed, _, _, _ = check_permission(viewer(), load_permissions())
     if camera not in allowed:
         abort(403)
     return camera, metered, token
 
 
 @app.route("/live/<camera>/master.m3u8")
-@login_required
+@viewer_or_login
 def live_hls(camera):
     """Master playlist: authorise, ask go2rtc, and point at our own routes.
 
@@ -1302,7 +1365,7 @@ def live_hls(camera):
     /live/<camera>.m3u8 -- the latter would also match the MP4 rule with the
     suffix swallowed into the camera name.
     """
-    username = current_user()
+    username = viewer()
     allowed_cameras, audio_cameras, _, _ = check_permission(username, load_permissions())
     if camera not in allowed_cameras:
         abort(403)
@@ -1393,7 +1456,7 @@ def live_hls(camera):
 
 
 @app.route("/hls/<path:sub>")
-@login_required
+@viewer_or_login
 def hls_proxy(sub):
     """Media playlists and segments, authorised by the go2rtc session id.
 
@@ -1444,9 +1507,9 @@ def hls_proxy(sub):
 
 
 @app.route("/live/<camera>")
-@login_required
+@viewer_or_login
 def live(camera):
-    username = current_user()
+    username = viewer()
 
     permissions = load_permissions()
     allowed_cameras, audio_cameras, _, _ = check_permission(username, permissions)
@@ -2338,10 +2401,10 @@ def talk_volume(camera):
 
 
 @app.route("/")
-@login_required
+@viewer_or_login
 def dashboard():
     """livecam's own landing page: the permitted cameras, live."""
-    username = current_user()
+    username = viewer()
     permissions = load_permissions()
     allowed_cameras, audio_cameras, ptz_cameras, talk_cameras = check_permission(username, permissions)
     # Two independent gates, both required: the permission grant above, and
@@ -2360,6 +2423,7 @@ def dashboard():
     return render_template(
         "index.html",
         username=username,
+        home_viewer=username == HOME_VIEWER,
         # Whether to offer the recorded archive at all. Same grant the
         # /frigate/ route enforces, so the link never points somewhere the
         # user would be refused.

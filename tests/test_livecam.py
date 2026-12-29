@@ -244,6 +244,82 @@ def check(name, condition, detail=""):
         failures.append(name)
 
 
+def home_viewer_checks():
+    """The no-sign-in viewer on the home network: live video only, only when
+    the home proxy vouched for the request, only while it's configured."""
+    with open(PERMS) as f:
+        original = f.read()
+    try:
+        # Off until configured: the fixture has no _home_viewer.
+        r = app.test_client().get("/", headers={**HOME, "Accept": "text/html"})
+        check("home viewer is off without a _home_viewer entry",
+              r.status_code == 302 and "/login" in r.headers["Location"], r.status_code)
+
+        with open(PERMS, "w") as f:
+            f.write(original + "_home_viewer:\n  cameras: all\n  audio: true\n  ptz: true\n")
+
+        v = app.test_client()
+        r = v.get("/", headers=HOME)
+        page = r.get_data(as_text=True)
+        check("home viewer: dashboard opens without signing in", r.status_code == 200, r.status_code)
+        check("home viewer: sees every camera any account can see ('all')",
+              page.count("data-camera=") == 4, page.count("data-camera="))
+        check("home viewer: page offers sign-in, not sign-out",
+              "sign in for sound" in page and "sign out" not in page)
+        check("home viewer: no recordings or audit links",
+              "/frigate/" not in page and 'href="/audit"' not in page)
+        m = re.search(r'let TOKEN = "([^"]+)"', page)
+        vtoken = m.group(1) if m else ""
+        check("home viewer: gets a live token", bool(vtoken))
+
+        grants = livecam.check_permission(livecam.HOME_VIEWER, livecam.load_permissions())
+        check("home viewer: no audio, PTZ or talk even if the entry asks for them",
+              grants[1] == set() and grants[2] == set() and grants[3] == set(), grants)
+
+        r = v.post("/api/heartbeat", json={"token": vtoken, "watching": True}, headers=HOME)
+        check("home viewer: heartbeat works", r.status_code == 200, r.status_code)
+        check("home viewer: heartbeat sets no session cookie",
+              "session=" not in r.headers.get("Set-Cookie", ""), r.headers.get("Set-Cookie"))
+        r = v.post("/api/token", json={"old": vtoken}, headers=HOME)
+        check("home viewer: token renewal works", r.status_code == 200, r.status_code)
+        r = v.get(f"/live/not-a-camera?token={vtoken}", headers=HOME)
+        check("home viewer: unknown camera refused", r.status_code == 403, r.status_code)
+
+        # Everything that isn't plain live video still needs a sign-in.
+        for method, path in [("GET", "/audit"), ("GET", "/frigate/"), ("GET", "/api/sessions"),
+                             ("POST", "/ptz/the-boiz"), ("GET", "/soundboard"),
+                             ("POST", "/talk/the-boiz/play")]:
+            r = v.open(path, method=method, headers=HOME)
+            check(f"home viewer: {method} {path} still needs a sign-in",
+                  r.status_code in (302, 401), r.status_code)
+
+        # Only the home proxy can vouch. Missing, external or made-up values
+        # are the public route.
+        for label, headers in [("no route header", {"Host": PUB}),
+                               ("route=external", {"Host": PUB, "X-Homelab-Route": "external"}),
+                               ("route=homey", {"Host": PUB, "X-Homelab-Route": "homey"})]:
+            r = app.test_client().get("/", headers={**headers, "Accept": "text/html"})
+            check(f"home viewer: refused with {label}",
+                  r.status_code == 302 and "/login" in r.headers["Location"], r.status_code)
+            r = app.test_client().get(f"/live/the-boiz?token={vtoken}", headers=headers)
+            check(f"home viewer: video refused with {label}", r.status_code == 401, r.status_code)
+
+        # The reserved name is never a real account.
+        r = app.test_client().post("/login", data={"username": livecam.HOME_VIEWER, "password": ""},
+                                   headers=HOME)
+        check("home viewer: its name can't be used to sign in", r.status_code == 401, r.status_code)
+
+        # Signing in at home still gives the person's own grants.
+        s = app.test_client()
+        s.post("/login", data={"username": "admin", "password": PASSWORD}, headers=HOME)
+        page = s.get("/", headers=HOME).get_data(as_text=True)
+        check("signed in at home: own account, not the home viewer",
+              "sign out" in page and "/frigate/" in page and "watching on the home network" not in page)
+    finally:
+        with open(PERMS, "w") as f:
+            f.write(original)
+
+
 def main():
     c = app.test_client()
 
@@ -1562,6 +1638,8 @@ def main():
     finally:
         livecam.log.removeHandler(handler)
         livecam._player_stats_last.clear()
+
+    home_viewer_checks()
 
     print()
     print("ALL PASS" if not failures else "FAILURES: " + ", ".join(failures))
