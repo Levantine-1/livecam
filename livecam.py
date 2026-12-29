@@ -123,10 +123,7 @@ SOUNDBOARD_MIME = {
 # cannot see this container's filesystem. It therefore needs an address that
 # resolves from *there*, not from the browser -- hence its own setting rather
 # than reusing a request's Host header.
-_lan_host_env = os.environ.get("LAN_HOSTNAME", "")
-TALK_CLIP_BASE_URL = os.environ.get(
-    "TALK_CLIP_BASE_URL", f"http://{_lan_host_env}" if _lan_host_env else ""
-).rstrip("/")
+TALK_CLIP_BASE_URL = os.environ.get("TALK_CLIP_BASE_URL", "").rstrip("/")
 # How long a signed clip URL stays valid. Only has to outlive one go2rtc fetch.
 TALK_CLIP_TTL_SECONDS = int(os.environ.get("TALK_CLIP_TTL_SECONDS", "120"))
 # These cameras expose exactly ONE talk channel, already held open by go2rtc's
@@ -136,11 +133,12 @@ TALK_CLIP_TTL_SECONDS = int(os.environ.get("TALK_CLIP_TTL_SECONDS", "120"))
 # than stacking noises in a room.
 TALK_MIN_GAP_SECONDS = float(os.environ.get("TALK_MIN_GAP_SECONDS", "1.5"))
 
-# Which hostname served this request decides two things: whether to nudge the
-# viewer towards the LAN URL, and whether the bytes count as billable AWS
-# egress. Both hang off the same signal.
-PUBLIC_HOSTNAME = os.environ.get("PUBLIC_HOSTNAME", "")
-LAN_HOSTNAME = os.environ.get("LAN_HOSTNAME", "")
+# Which way a request came in decides whether its bytes count as billable AWS
+# egress, plus the HD/SD default, the idle prompt and session sliding. There
+# is one address: at home its name resolves to `service`, elsewhere to the AWS
+# bastion. Whichever nginx it came through sets this header, replacing any
+# value the client sent (ansible: homelab-route.conf.j2 and the vhosts).
+ROUTE_HEADER = "X-Homelab-Route"
 
 # A full-resolution viewer costs ~7 Mbps (~2.95 GB/hour). Past this many
 # *concurrent full-quality* streams the home uplink, not the CPU, becomes
@@ -586,31 +584,13 @@ def audit_recent(days=AUDIT_PAGE_DAYS):
     return rows
 
 
-def lan_switch_context():
-    """Template variables for the "you could be on the LAN" behaviour.
-
-    Only meaningful on the public hostname, and only when a LAN hostname
-    exists to offer. Both the banner and the reachability probe hang off
-    this, so they can never disagree about which route the viewer is on.
-    """
-    offer = is_public_request() and bool(LAN_HOSTNAME)
-    return {
-        "offer_lan": offer,
-        "lan_hostname": LAN_HOSTNAME,
-        "lan_url": f"https://{LAN_HOSTNAME}/" if LAN_HOSTNAME else None,
-        "lan_ping_url": f"https://{LAN_HOSTNAME}/api/ping" if LAN_HOSTNAME else None,
-    }
-
-
 def is_public_request():
-    """True when this request arrived on the internet-facing hostname.
+    """True unless the home proxy vouched for this request.
 
-    request.host is the Host header nginx-proxy matched the vhost on, so it
-    distinguishes the two names even though both land on the same container.
+    A missing or unknown value counts as public: that is the side that costs
+    money, so doubt must not switch the meter and the idle prompt off.
     """
-    if not PUBLIC_HOSTNAME:
-        return False
-    return request.host.split(":")[0].lower() == PUBLIC_HOSTNAME.lower()
+    return request.headers.get(ROUTE_HEADER, "").strip().lower() != "home"
 
 
 # --------------------------------------------------------------------------
@@ -821,15 +801,11 @@ def current_user():
     return session.get("user")
 
 
-def _start_session(username, login_at=None):
-    """A fresh session for `username`, remembered for SESSION_LIFETIME_HOURS.
-
-    `login_at` is carried over by a handoff, so moving between hostnames
-    keeps the original login time rather than restarting the clock.
-    """
+def _start_session(username):
+    """A fresh session for `username`, remembered for SESSION_LIFETIME_HOURS."""
     session.clear()
     session["user"] = username
-    session["login_at"] = login_at if login_at is not None else time.time()
+    session["login_at"] = time.time()
     # Identifies this one device's login, so the audit page can end it
     # without touching other devices signed in to the same account.
     session["sid"] = secrets.token_urlsafe(16)
@@ -884,11 +860,7 @@ def login():
             log.warning("login failed user=%s ip=%s", username, ip)
             error = "Incorrect username or password."
 
-    # Offered here too, not just on the dashboard: someone who switches
-    # before typing their password needs no handoff token at all, because
-    # they log in on the LAN origin to begin with.
-    return render_template("login.html", error=error, next=target,
-                           **lan_switch_context()), (
+    return render_template("login.html", error=error, next=target), (
         200 if request.method == "GET" else 401
     )
 
@@ -897,96 +869,6 @@ def login():
 def logout():
     session.clear()
     return redirect(url_for("login"))
-
-
-# --------------------------------------------------------------------------
-# Moving a viewer from the public route onto the LAN route
-#
-# The public page probes the LAN hostname and offers to switch. Both names
-# reach this same container, but they are different origins, so the session
-# cookie does not follow -- and sending someone from a working page to a
-# login form is worse than leaving them where they were.
-#
-# The alternative was a cookie scoped to `.levantine.io`, which would have
-# handed livecam's session cookie to every other app on the domain. A
-# single-use signed token costs a few lines and leaks nothing.
-# --------------------------------------------------------------------------
-HANDOFF_MAX_AGE_SECONDS = int(os.environ.get("HANDOFF_MAX_AGE_SECONDS", "60"))
-_handoff_lock = threading.Lock()
-_handoff_used = set()
-
-
-def _handoff_serializer():
-    return URLSafeTimedSerializer(app.secret_key, salt="livecam-handoff")
-
-
-@app.route("/api/ping")
-def ping():
-    """Reachability probe. Deliberately unauthenticated and empty.
-
-    The public page uses this to find out whether the LAN address is
-    reachable from wherever the viewer currently is. It has to answer
-    cross-origin to be useful, so it says nothing at all beyond "something
-    is listening here" -- no body, no session, no data.
-    """
-    resp = Response(status=204)
-    if PUBLIC_HOSTNAME:
-        resp.headers["Access-Control-Allow-Origin"] = f"https://{PUBLIC_HOSTNAME}"
-        resp.headers["Vary"] = "Origin"
-    resp.headers["Cache-Control"] = "no-store"
-    return resp
-
-
-@app.route("/api/handoff", methods=["POST"])
-@login_required
-def handoff_token():
-    """Mint a short-lived token that moves this session to the other hostname."""
-    token = _handoff_serializer().dumps(
-        {"user": current_user(), "login_at": session["login_at"]})
-    return jsonify({"token": token, "max_age": HANDOFF_MAX_AGE_SECONDS})
-
-
-@app.route("/handoff")
-def handoff():
-    """Consume a handoff token and start a session for the named user."""
-    token = request.args.get("t", "")
-    try:
-        payload = _handoff_serializer().loads(
-            token, max_age=HANDOFF_MAX_AGE_SECONDS
-        )
-    except SignatureExpired:
-        log.warning("handoff token expired")
-        return redirect(url_for("login"))
-    except BadSignature:
-        log.warning("handoff token invalid")
-        return redirect(url_for("login"))
-    if not isinstance(payload, dict):
-        # The pre-24h format: a bare username with no login time to inherit.
-        log.warning("handoff token in old format")
-        return redirect(url_for("login"))
-    username, login_at = payload.get("user"), payload.get("login_at")
-
-    # Single use. One gunicorn worker holds all of this, which is the same
-    # reason live-stream tokens work at all here.
-    with _handoff_lock:
-        if token in _handoff_used:
-            log.warning("handoff token replayed user=%s", username)
-            return redirect(url_for("login"))
-        _handoff_used.add(token)
-        # The set only needs to outlive the token's own validity window.
-        if len(_handoff_used) > 512:
-            _handoff_used.clear()
-
-    # A token names a user who may since have been removed from
-    # permissions.yml, so re-check rather than trusting the signature alone.
-    if username not in user_entries(load_permissions()):
-        log.warning("handoff for unknown user=%s", username)
-        return redirect(url_for("login"))
-
-    # The original login time, so hopping hosts can't stretch the 24h window.
-    _start_session(username, login_at=login_at)
-    log.info("handoff accepted user=%s host=%s", username, request.host)
-    return redirect("/")
 
 
 def _intersect_grant(cameras, value):
@@ -2497,13 +2379,6 @@ def dashboard():
         egress_bytes=used,
         account_egress_bytes=account_egress_this_month(),
         free_tier_bytes=FREE_TIER_BYTES,
-        # There is a session here, so switching hosts needs a handoff token;
-        # the login page has none and needs none.
-        authed=True,
-        # The banner and the LAN probe are both nudges for people already at
-        # home on the public URL, so both only make sense on that hostname
-        # -- and only if a LAN hostname exists to send them to.
-        **lan_switch_context(),
     )
 
 
@@ -2649,6 +2524,7 @@ def frigate(path):
 # Safe because it goes in before </body> and therefore OUTSIDE <div id="root">,
 # which is the element React manages; React never sees or removes it.
 BACK_TO_LIVE_SNIPPET = """
+<script src="/__route/banner.js" defer></script>
 <a href="/" id="livecam-back" title="Back to the live view">\u2190 Live</a>
 <style>
   #livecam-back {

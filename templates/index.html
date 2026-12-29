@@ -12,14 +12,6 @@
   header .who { color:#9aa3b2; font-size:.85rem; }
   header a { color:#7db3ff; text-decoration:none; font-size:.85rem; }
   header .spacer { margin-left:auto; }
-  .banner { display:flex; flex-wrap:wrap; align-items:center; gap:.75rem;
-            padding:.7rem 1rem; background:#1f2a19; border-bottom:1px solid #3a4c2e;
-            font-size:.9rem; color:#dcecc9; }
-  .banner a { color:#a8e06a; font-weight:600; }
-  .banner button { margin-left:auto; background:transparent; border:1px solid #3a4c2e;
-                   color:#9aa3b2; border-radius:6px; padding:.25rem .6rem;
-                   font-size:.8rem; cursor:pointer; }
-  .banner[hidden] { display:none; }
   .usage { padding:.6rem 1rem; font-size:.8rem; color:#9aa3b2;
            border-bottom:1px solid #2a2f3a; }
   .usage .bar { height:5px; margin-top:.4rem; border-radius:3px; background:#2a2f3a;
@@ -87,7 +79,7 @@
      the name, three badges and six controls, and `.right`'s margin-left:auto
      then pushes the buttons off-screen entirely rather than overflowing
      visibly. Letting it wrap keeps every control reachable, and scales on its
-     own as more buttons are added. Same approach .banner already uses. */
+     own as more buttons are added. */
   @media (max-width: 700px) {
     #overlay .bar { flex-wrap:wrap; row-gap:.4rem; }
     #overlay .bar .right { margin-left:0; width:100%; flex-wrap:wrap; }
@@ -128,21 +120,6 @@
   {% if recordings_allowed %}<a href="/frigate/">recordings &amp; timeline &rarr;</a>{% endif %}
   <a href="{{ url_for('logout') }}">sign out</a>
 </header>
-
-{% if offer_lan %}
-<!-- Only rendered on the public hostname. Reaching the house from outside
-     goes out to AWS and back down the home uplink, so watching from the
-     sofa on this URL pays for a round trip to Oregon that the LAN link
-     avoids entirely. -->
-<div class="banner" id="homeBanner" hidden>
-  <span>
-    At home? Use <a href="{{ lan_url }}">{{ lan_hostname }}</a> instead &mdash;
-    it stays on your home network, so it is faster and costs nothing.
-    This address routes through AWS and counts against the data allowance below.
-  </span>
-  <button type="button" id="dismissBanner">Dismiss</button>
-</div>
-{% endif %}
 
 <!-- The account's real month-to-date AWS egress (every site, uploads
      included, from the homelab's egress tracker via Prometheus), with this
@@ -315,7 +292,8 @@
   <p class="notice" id="sbStatus" hidden></p>
 </dialog>
 
-{% include "_lan_switch.html" %}
+<!-- "Local / External connection" label, served by the proxy in front. -->
+<script src="/__route/banner.js" defer></script>
 
 <script>
 // Tiles deliberately pull the camera's own low-res substream (~0.65 Mbps)
@@ -339,7 +317,7 @@ const overlayRateEl = document.getElementById('overlayRate');
 const overlayTotalEl = document.getElementById('overlayTotal');
 const overlayLeftEl = document.getElementById('overlayLeft');
 // SD on the public route, HD at home -- decided server-side from the
-// hostname. A manual pick replaces it for the rest of this page's life, so
+// route. A manual pick replaces it for the rest of this page's life, so
 // choosing HD once doesn't have to be repeated for every camera.
 let preferredQuality = {{ default_quality | tojson }};
 const dlg = document.getElementById('idle');
@@ -1674,20 +1652,10 @@ document.getElementById('resume').addEventListener('click', () => {
   dlg.close(); lastActive = Date.now(); location.reload();
 });
 
-// Dismissal is remembered per browser so the banner informs once rather
-// than nagging every visit. Keyed by hostname so dismissing it on a phone
-// away from home doesn't also hide it later at home on a different device.
-const banner = document.getElementById('homeBanner');
-if (banner) {
-  const KEY = 'livecam.homeBanner.dismissed.' + location.hostname;
-  let dismissed = false;
-  try { dismissed = localStorage.getItem(KEY) === '1'; } catch (e) { /* private mode */ }
-  banner.hidden = dismissed;
-  document.getElementById('dismissBanner').addEventListener('click', () => {
-    banner.hidden = true;
-    try { localStorage.setItem(KEY, '1'); } catch (e) { /* nothing to do */ }
-  });
-}
+// This phone left the house, or came home, with the page open. The quality
+// default and the idle prompt were chosen for the other route, so start over:
+// otherwise HD would keep streaming over billed egress and never ask.
+window.addEventListener('homelab:route', () => location.reload());
 
 const usageEl = document.getElementById('usage');
 const usageText = document.getElementById('usageText');

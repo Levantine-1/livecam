@@ -58,8 +58,7 @@ the LAN. ZoneMinder needed a second account per person; this does not.
 A login is **remembered on the device for 24 hours**
 (`SESSION_LIFETIME_HOURS`), counted from the login itself rather than
 extended by activity, and enforced server-side as well as by the cookie's
-expiry. Switching to the LAN hostname carries the original login time
-across, so it neither asks for the password again nor restarts the clock.
+expiry. Home and away share one address, so they share the login too.
 
 Access to the recorded archive is a **separate grant** (`recordings: true`)
 from live viewing. Frigate has no per-camera or per-audio gating matching
@@ -83,34 +82,35 @@ password:
 python3 -c "from werkzeug.security import generate_password_hash as h; import getpass; print(h(getpass.getpass()))"
 ```
 
-## The two hostnames
+## One address, two routes
 
-`livecam.levantine.io` is the public route: it resolves to AWS and relays
-back down into the house over WireGuard. `livecam-lan.levantine.io` resolves
-to `service` at 10.69.69.133, which terminates TLS and proxies to the Docker
-host -- **not** straight to the Docker host, which is unreachable from the
-house. dockerhost1 has one NIC on the internal 192.168.1.0/24 network behind
-OPNsense, and the home LAN sits on OPNsense's WAN side, so nothing at home
-can route to it; `service` is the only VM with an interface on both. Both
-names are served by the same container and covered by the existing
-`*.levantine.io` wildcard cert -- which is exactly why the LAN name is a
-flat label rather than `livecam.local.levantine.io`, since a wildcard
-matches only one label.
+`livecam.levantine.io` works everywhere. Outside the house, public DNS
+resolves it to the AWS bastion, which relays into the house over WireGuard;
+every frame is billed as egress. At home, the router's own DNS resolves the
+same name to `service` (10.69.69.50), which proxies to the Docker host, so
+nothing leaves the house. `service` is in the middle because the home LAN
+can't route to the lab network (192.168.1.0/24) itself.
 
-Switching between them is offered automatically rather than remembered:
-on the public hostname the page probes `https://livecam-lan.../api/ping`,
-and if it answers, offers to switch with a short countdown. Accepting
-trades a single-use `itsdangerous` token through `/api/handoff` so the
-session survives the origin change -- rather than widening the session
-cookie to `.levantine.io`, which would hand it to every other app on the
-domain. Declining is remembered for the session only, since being at home
-is not a permanent property of a browser.
+The app can't tell the routes apart by hostname, so the proxies say: `service`
+sets `X-Homelab-Route: home`, the public path sets `external`, and both replace
+anything the client sent. A missing or unknown value counts as external. That
+one signal (`is_public_request()`) decides:
 
-Watching from home on the *public* name sends every frame up the uplink to
-Oregon and back down again, billed as egress, so the dashboard shows a
-dismissible banner on that hostname only, linking to the LAN one. It is
-never shown on the LAN hostname, and dismissal is remembered per browser and
-per hostname in `localStorage`.
+- whether bytes count on the egress meter;
+- SD (external) or HD (home) as the default quality;
+- the "still watching?" prompt, which exists only on the external route;
+- whether watching keeps the login alive past 24 hours (home only).
+
+The small "Local connection / External connection" label is
+`/__route/banner.js`, served by the proxies, not by this app (ansible repo,
+`roles/os_configs/nginx_reverse_proxy`). It notices when a phone changes
+network with the page open, and the dashboard then reloads.
+
+A device that brings its own DNS (Android Private DNS, a VPN, iCloud Private
+Relay) takes the external route even at home, and the label says so.
+
+`livecam-lan.levantine.io` is the older home-only name. The uptime probe and
+go2rtc's clip downloads still use it inside the lab.
 
 ## Audit log
 
@@ -136,9 +136,9 @@ restart their streams in place -- a camera open full screen stays open.
 
 ## Background viewing
 
-On the LAN hostname there is no "still watching?" prompt at all, and a
+On the home route there is no "still watching?" prompt at all, and a
 login stays valid for as long as a video is actually playing (each heartbeat
-from a playing page slides the 24-hour window). The public hostname keeps
+from a playing page slides the 24-hour window). The external route keeps
 both limits, since every byte there is billed.
 
 Switching apps, locking the phone or hiding the tab stops every stream at
@@ -193,7 +193,7 @@ The meter shows the account's **real** AWS egress this month against the
   `EGRESS_PROM_URL` (cached 60s, 2s timeout).
 - If that is unset or unreachable, the meter falls back to camera traffic
   only and is labelled *camera traffic via AWS*: a lower bound on the bill.
-- Camera traffic counts bytes served **via the public hostname only**; LAN
+- Camera traffic counts bytes served **via the external route only**; home
   traffic never leaves the house. Stored in SQLite on a writable volume
   (`/opt/livecam/data`), keyed by UTC `YYYY-MM`, accumulated in memory and
   flushed on size or age (and when a stream ends).
@@ -245,8 +245,7 @@ its env vars, Vault-injected secrets and volumes are declared.
 |---|---|
 | `FRIGATE_URL` | Frigate on the `frigate` VM -- recordings, timeline, export |
 | `GO2RTC_URL` | go2rtc (bundled with Frigate) -- live view only |
-| `PUBLIC_HOSTNAME` | Hostname that routes via AWS; drives the banner and what counts as egress |
-| `LAN_HOSTNAME` | Hostname that stays on the LAN; the banner's link target |
+| `TALK_CLIP_BASE_URL` | Address go2rtc fetches soundboard clips from; must resolve on the `frigate` VM |
 | `PERMISSIONS_FILE` | Per-user permission config (default `/app/config/permissions.yml`), see `config/permissions.yml.example` |
 | `CAMERAS_FILE` | PTZ-capable cameras and their ONVIF details (default `/app/config/cameras.yml`) -- empty until real hardware exists |
 | `CAMERA_USERNAME` / `CAMERA_PASSWORD` | Assumed-shared account for ONVIF, reusing the RTSP credentials already in Vault at `kv/data/cameras/amcrest` -- overridable per camera in `CAMERAS_FILE` |
@@ -260,7 +259,6 @@ its env vars, Vault-injected secrets and volumes are declared.
 | `AUDIT_DB` | SQLite path for the viewing audit log (default `/app/data/audit.db`) |
 | `AUDIT_RETENTION_DAYS` | How long audit rows are kept (default 90) |
 | `LAN_HEARTBEAT_TIMEOUT_SECONDS` | How long the server keeps a LAN page's token after its heartbeats stop (default 900) -- there is no idle prompt on the LAN |
-| `HANDOFF_MAX_AGE_SECONDS` | Validity window for a single-use public->LAN session handoff token (default 60) |
 | `SESSION_COOKIE_SECURE` | Off by default: plain HTTP to this container is a supported path (nginx-proxy runs `HTTPS_METHOD=noredirect`, and the AWS relay arrives over HTTP), and setting it without that being true end to end makes login loop silently |
 
 ## Known caveat

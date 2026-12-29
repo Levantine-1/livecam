@@ -76,7 +76,8 @@ with open(CAMERAS, "w") as f:
     )
 
 PUB = "livecam.levantine.io"
-LAN = "livecam-lan.levantine.io"
+# One hostname for both routes; the home proxy marks its requests.
+HOME = {"Host": PUB, "X-Homelab-Route": "home"}
 
 os.environ.update(
     FRIGATE_URL="http://frigate.invalid:5000",
@@ -86,8 +87,7 @@ os.environ.update(
     EGRESS_DB=DB,
     AUDIT_DB=AUDIT,
     FLASK_SECRET_KEY="test-secret",
-    PUBLIC_HOSTNAME=PUB,
-    LAN_HOSTNAME=LAN,
+    TALK_CLIP_BASE_URL="http://livecam-lan.levantine.io",
     CAMERA_USERNAME="admin",
     CAMERA_PASSWORD="test-camera-password",
 )
@@ -280,14 +280,10 @@ def main():
           page.count('data-camera=') == 4, page.count('data-camera='))
     check("tiles are labelled with friendly names derived from the slug",
           "The Boiz" in page and "The Gurlz" in page)
-    check("home banner shown on the public hostname",
-          'id="homeBanner"' in page and LAN in page)
+    check("connection label loaded on the dashboard", '/__route/banner.js' in page)
+    check("dashboard reloads when the route changes", "'homelab:route'" in page)
     check("usage meter rendered", 'id="usage"' in page)
     token = re.search(r'let TOKEN = "([^"]+)"', page).group(1)
-
-    r = c.get("/", headers={"Host": LAN})
-    check("home banner absent on the LAN hostname",
-          'id="homeBanner"' not in r.get_data(as_text=True))
 
     # Regression guard. preload="none" on the tiles is a data-saving hint that
     # mobile Chrome honours far more literally than desktop: tiles painted one
@@ -502,7 +498,7 @@ def main():
         before_lan = livecam.egress_this_month()
         fake_seg3 = FakeUpstreamResponse(200, "video/mp4", seg_chunks)
         livecam.requests.request = lambda *a, **kw: fake_seg3
-        c.get("/frigate/vod/the-boiz/start/0/end/1/seg-3.m4s", headers={"Host": LAN}).data
+        c.get("/frigate/vod/the-boiz/start/0/end/1/seg-3.m4s", headers=HOME).data
         livecam.record_egress(0, flush=True)
         check("streamed responses over the LAN hostname are not metered",
               livecam.egress_this_month() == before_lan, livecam.egress_this_month())
@@ -533,10 +529,13 @@ def main():
 
     with app.test_request_context("/", headers={"Host": PUB}):
         public = livecam.is_public_request()
-    with app.test_request_context("/", headers={"Host": LAN}):
+    with app.test_request_context("/", headers=HOME):
         lan = livecam.is_public_request()
-    check("public hostname is metered and the LAN hostname is not",
+    check("the public route is metered and the home route is not",
           public and not lan, (public, lan))
+    for value in ("external", "", "homes", "home, external", "external, home"):
+        with app.test_request_context("/", headers={"Host": PUB, "X-Homelab-Route": value}):
+            check(f"route header {value!r} counts as external", livecam.is_public_request())
 
     r = c.get("/api/usage", headers={"Host": PUB})
     check("/api/usage reports the counter",
@@ -651,31 +650,31 @@ def main():
     # id -> owner mapping is the entire authorisation story for them.
     session_probe = app.test_client()
     session_probe.post("/login", data={"username": "admin", "password": PASSWORD},
-                       headers={"Host": LAN})
+                       headers=HOME)
     with livecam._hls_lock:
         livecam._hls_sessions["testsid"] = {
             "user": "admin", "camera": "the-boiz",
             "quality": "sub", "metered": False, "seen": __import__("time").time(),
         }
-    r = app.test_client().get("/hls/segment.ts?id=testsid", headers={"Host": LAN})
+    r = app.test_client().get("/hls/segment.ts?id=testsid", headers=HOME)
     check("HLS segment refused without a livecam session", r.status_code == 401, r.status_code)
 
     other_user = app.test_client()
     other_user.post("/login", data={"username": "guest", "password": PASSWORD},
-                    headers={"Host": LAN})
-    r = other_user.get("/hls/segment.ts?id=testsid", headers={"Host": LAN})
+                    headers=HOME)
+    r = other_user.get("/hls/segment.ts?id=testsid", headers=HOME)
     check("HLS session belonging to another user is refused",
           r.status_code == 403, r.status_code)
 
-    r = session_probe.get("/hls/segment.ts?id=nosuchsession", headers={"Host": LAN})
+    r = session_probe.get("/hls/segment.ts?id=nosuchsession", headers=HOME)
     check("unknown HLS session id is refused", r.status_code == 403, r.status_code)
-    r = session_probe.get("/hls/segment.ts", headers={"Host": LAN})
+    r = session_probe.get("/hls/segment.ts", headers=HOME)
     check("HLS request with no session id is refused", r.status_code == 403, r.status_code)
-    r = session_probe.get("/hls/..%2Fapi%2Fstreams?id=testsid", headers={"Host": LAN})
+    r = session_probe.get("/hls/..%2Fapi%2Fstreams?id=testsid", headers=HOME)
     check("HLS path traversal is refused", r.status_code in (400, 404), r.status_code)
 
     r = app.test_client().get(
-        "/live/the-boiz/master.m3u8", headers={"Host": LAN})
+        "/live/the-boiz/master.m3u8", headers=HOME)
     check("HLS master requires a login", r.status_code in (302, 401), r.status_code)
 
     # The full-quality cap counts sessions seen *recently*, not every session
@@ -701,7 +700,7 @@ def main():
     # iOS's native player keeps fetching segments while the phone is locked.
     # Segments must stop being served once the page's heartbeat lapses, the
     # same rule the MP4 path applies per chunk.
-    hb_page = session_probe.get("/", headers={"Host": LAN}).get_data(as_text=True)
+    hb_page = session_probe.get("/", headers=HOME).get_data(as_text=True)
     hb_token = re.search(r'let TOKEN = "([^"]+)"', hb_page).group(1)
     with livecam._hls_lock:
         livecam._hls_sessions["beatsid"] = {
@@ -712,12 +711,12 @@ def main():
     try:
         livecam.requests.get = lambda *a, **kw: FakeUpstreamResponse(
             200, "video/mp2t", [b"x" * 1000])
-        r = session_probe.get("/hls/segment.ts?id=beatsid", headers={"Host": LAN})
+        r = session_probe.get("/hls/segment.ts?id=beatsid", headers=HOME)
         check("HLS segment served while the page's heartbeat is fresh",
               r.status_code == 200, r.status_code)
         with livecam._sessions_lock:
             livecam._live_sessions[hb_token]["seen"] = time.time() - 10 ** 6
-        r = session_probe.get("/hls/segment.ts?id=beatsid", headers={"Host": LAN})
+        r = session_probe.get("/hls/segment.ts?id=beatsid", headers=HOME)
         check("HLS segment refused once the page's heartbeat lapsed",
               r.status_code == 403, r.status_code)
         with livecam._hls_lock:
@@ -725,7 +724,7 @@ def main():
                 "user": "admin", "camera": "the-boiz", "quality": "sub",
                 "metered": False, "seen": time.time(),
             }
-        r = session_probe.get("/hls/segment.ts?id=nobeatsid", headers={"Host": LAN})
+        r = session_probe.get("/hls/segment.ts?id=nobeatsid", headers=HOME)
         check("HLS session with no live token is refused", r.status_code == 403, r.status_code)
     finally:
         livecam.requests.get = real_requests_get
@@ -751,7 +750,7 @@ def main():
     # --- idle timeout differs by route, in the same process ---
     with app.test_request_context("/", headers={"Host": PUB}):
         pub_idle, pub_beat = livecam.idle_settings()
-    with app.test_request_context("/", headers={"Host": LAN}):
+    with app.test_request_context("/", headers=HOME):
         lan_idle, lan_beat = livecam.idle_settings()
     check("the LAN never prompts 'still watching?', public keeps its prompt",
           lan_idle == 0 and pub_idle > 0, (pub_idle, lan_idle))
@@ -777,12 +776,12 @@ def main():
 
     part = app.test_client()
     part.post("/login", data={"username": "partial", "password": PASSWORD},
-              headers={"Host": LAN})
+              headers=HOME)
 
     # `partial` is granted ptz on the-boiz AND the-gurlz, but only the-boiz
     # is declared PTZ-capable -- the value that actually reaches the client
     # must be the intersection of both, not either gate alone.
-    dash_html = part.get("/", headers={"Host": LAN}).get_data(as_text=True)
+    dash_html = part.get("/", headers=HOME).get_data(as_text=True)
     check("both gates intersected correctly reach the client",
           "PTZ_CAMERAS = new Set([\"the-boiz\"])" in dash_html, dash_html.count("the-boiz"))
 
@@ -805,7 +804,7 @@ def main():
     livecam.CAMERAS_FILE = broken_path
     check("a directory where the file should be degrades to no PTZ cameras",
           livecam.load_camera_config() == {})
-    dash_after_break = part.get("/", headers={"Host": LAN})
+    dash_after_break = part.get("/", headers=HOME)
     check("the dashboard survives a broken CAMERAS_FILE rather than 500ing",
           dash_after_break.status_code == 200, dash_after_break.status_code)
 
@@ -824,7 +823,7 @@ def main():
     livecam.CAMERAS_FILE = saved_cameras_file
     check("restored config still works: the real fixture is back", livecam.load_camera_config())
 
-    r = part.post("/ptz/the-boiz", json={"command": "move_up"}, headers={"Host": LAN})
+    r = part.post("/ptz/the-boiz", json={"command": "move_up"}, headers=HOME)
     check("PTZ move accepted: both gates satisfied", r.status_code == 200, r.status_code)
     check("ContinuousMove reached the fake camera with the right velocity",
           FakeONVIFCamera.instances[-1].ptz_service.calls[-1]
@@ -835,7 +834,7 @@ def main():
     check("no per-camera username override -> falls back to CAMERA_USERNAME",
           FakeONVIFCamera.instances[-1].user == "admin")
 
-    r = part.post("/ptz/the-boiz", json={"command": "stop"}, headers={"Host": LAN})
+    r = part.post("/ptz/the-boiz", json={"command": "stop"}, headers=HOME)
     check("PTZ stop accepted", r.status_code == 200, r.status_code)
     check("Stop reached the fake camera",
           FakeONVIFCamera.instances[-1].ptz_service.calls[-1][0] == "Stop")
@@ -843,50 +842,50 @@ def main():
     # Single-click "step" (2026-08-27): a RelativeMove, not a timed
     # ContinuousMove+Stop -- travels the same fixed amount regardless of
     # network round-trip time.
-    r = part.post("/ptz/the-boiz", json={"command": "step_move_up"}, headers={"Host": LAN})
+    r = part.post("/ptz/the-boiz", json={"command": "step_move_up"}, headers=HOME)
     check("PTZ step accepted", r.status_code == 200, r.status_code)
     check("RelativeMove reached the fake camera with the right translation",
           FakeONVIFCamera.instances[-1].ptz_service.calls[-1]
           == ("RelativeMove", "profile-1", {"PanTilt": {"x": 0, "y": 0.1}}))
 
-    r = part.post("/ptz/the-gurlz", json={"command": "move_up"}, headers={"Host": LAN})
+    r = part.post("/ptz/the-gurlz", json={"command": "move_up"}, headers=HOME)
     check("permission grant alone is not enough: the-gurlz has no config entry",
           r.status_code == 403, r.status_code)
 
     other = app.test_client()
     other.post("/login", data={"username": "guest", "password": PASSWORD},
-               headers={"Host": LAN})
-    guest_html = other.get("/", headers={"Host": LAN}).get_data(as_text=True)
+               headers=HOME)
+    guest_html = other.get("/", headers=HOME).get_data(as_text=True)
     check("guest has no ptz grant at all: dashboard shows an empty PTZ_CAMERAS",
           "PTZ_CAMERAS = new Set([])" in guest_html)
-    r = other.post("/ptz/the-boiz", json={"command": "move_up"}, headers={"Host": LAN})
+    r = other.post("/ptz/the-boiz", json={"command": "move_up"}, headers=HOME)
     check("config flag alone is not enough: guest has no ptz grant for the-boiz",
           r.status_code == 403, r.status_code)
-    r = other.post("/ptz/the-boiz", json={"command": "step_move_up"}, headers={"Host": LAN})
+    r = other.post("/ptz/the-boiz", json={"command": "step_move_up"}, headers=HOME)
     check("the gate is command-agnostic: step commands are denied the same way",
           r.status_code == 403, r.status_code)
 
-    r = app.test_client().post("/ptz/the-boiz", json={"command": "move_up"}, headers={"Host": LAN})
+    r = app.test_client().post("/ptz/the-boiz", json={"command": "move_up"}, headers=HOME)
     check("PTZ requires a session at all", r.status_code == 401, r.status_code)
 
-    r = part.post("/ptz/the-boiz", json={"command": "spin_wildly"}, headers={"Host": LAN})
+    r = part.post("/ptz/the-boiz", json={"command": "spin_wildly"}, headers=HOME)
     check("an unrecognised command is refused, not silently ignored",
           r.status_code == 400, r.status_code)
 
     presets_before = len(FakeONVIFCamera.instances)
-    r = part.get("/ptz/the-boiz/presets", headers={"Host": LAN})
+    r = part.get("/ptz/the-boiz/presets", headers=HOME)
     check("presets endpoint returns the fake camera's real preset list",
           r.status_code == 200 and sorted(r.json["presets"]) == ["garden", "home"], r.json)
     check("preset fetch reuses the cached ONVIF client rather than reconnecting",
           len(FakeONVIFCamera.instances) == presets_before)
 
-    r = part.post("/ptz/the-boiz", json={"command": "preset_home"}, headers={"Host": LAN})
+    r = part.post("/ptz/the-boiz", json={"command": "preset_home"}, headers=HOME)
     check("a real preset name resolves and issues GotoPreset", r.status_code == 200, r.status_code)
     check("GotoPreset used the real token from GetPresets, not the name itself",
           FakeONVIFCamera.instances[-1].ptz_service.calls[-1]
           == ("GotoPreset", "profile-1", "preset-home"))
 
-    r = part.post("/ptz/the-boiz", json={"command": "preset_nonexistent"}, headers={"Host": LAN})
+    r = part.post("/ptz/the-boiz", json={"command": "preset_nonexistent"}, headers=HOME)
     check("an unknown preset name is refused server-side, not trusted from the request",
           r.status_code == 400, r.status_code)
 
@@ -922,7 +921,7 @@ def main():
 
     # `partial` has no `talk` grant at all, so the capability alone must not
     # be enough -- the mirror of the PTZ "both gates" test above.
-    r = part.post("/talk/the-boiz/play", json={"clip": "x.wav"}, headers={"Host": LAN})
+    r = part.post("/talk/the-boiz/play", json={"clip": "x.wav"}, headers=HOME)
     check("capability without a talk grant is refused", r.status_code == 403, r.status_code)
 
     talk_perms = os.path.join(WORK, "permissions_talk.yml")
@@ -941,7 +940,7 @@ def main():
           talk_grant == {"the-boiz", "the-gurlz"}, talk_grant)
 
     # the-gurlz is granted but has no speaker declared -> still refused.
-    r = part.post("/talk/the-gurlz/play", json={"clip": "x.wav"}, headers={"Host": LAN})
+    r = part.post("/talk/the-gurlz/play", json={"clip": "x.wav"}, headers=HOME)
     check("a grant on a camera with no speaker is refused",
           r.status_code == 403, r.status_code)
 
@@ -966,33 +965,33 @@ def main():
     # The signed URL is what authorises go2rtc, which arrives with no session.
     token = livecam._soundboard_serializer().dumps("hello.wav")
     anon = app.test_client()
-    r = anon.get(f"/soundboard/raw/{token}", headers={"Host": LAN})
+    r = anon.get(f"/soundboard/raw/{token}", headers=HOME)
     check("a validly-signed clip URL serves without a session (go2rtc has none)",
           r.status_code == 200 and r.data == b"RIFF....WAVEfake", r.status_code)
-    r = anon.get("/soundboard/raw/not-a-real-token", headers={"Host": LAN})
+    r = anon.get("/soundboard/raw/not-a-real-token", headers=HOME)
     check("a forged clip token is refused", r.status_code == 403, r.status_code)
     r = anon.get(f"/soundboard/raw/{livecam._soundboard_serializer().dumps('nope.wav')}",
-                 headers={"Host": LAN})
+                 headers=HOME)
     check("a signed token for a missing clip is a 404, not a 500", r.status_code == 404,
           r.status_code)
 
     # Uploading is gated on `recordings`, a higher bar than playing.
     import io
-    r = part.post("/soundboard/upload", headers={"Host": LAN},
+    r = part.post("/soundboard/upload", headers=HOME,
                   data={"clip": (io.BytesIO(b"xx"), "x.wav")},
                   content_type="multipart/form-data")
     check("upload refused without the recordings grant", r.status_code == 403, r.status_code)
 
     admin_c = app.test_client()
-    admin_c.post("/login", data={"username": "admin", "password": PASSWORD}, headers={"Host": LAN})
-    r = admin_c.post("/soundboard/upload", headers={"Host": LAN},
+    admin_c.post("/login", data={"username": "admin", "password": PASSWORD}, headers=HOME)
+    r = admin_c.post("/soundboard/upload", headers=HOME,
                      data={"clip": (io.BytesIO(b"nope"), "payload.sh")},
                      content_type="multipart/form-data")
     check("upload refuses a non-audio extension", r.status_code == 400, r.status_code)
 
     saved_max = livecam.SOUNDBOARD_MAX_BYTES
     livecam.SOUNDBOARD_MAX_BYTES = 4
-    r = admin_c.post("/soundboard/upload", headers={"Host": LAN},
+    r = admin_c.post("/soundboard/upload", headers=HOME,
                      data={"clip": (io.BytesIO(b"way too many bytes"), "big.wav")},
                      content_type="multipart/form-data")
     check("upload refuses a clip over the size cap", r.status_code == 400, r.status_code)
@@ -1000,7 +999,7 @@ def main():
           not os.path.exists(os.path.join(livecam.SOUNDBOARD_DIR, "big.wav")))
     livecam.SOUNDBOARD_MAX_BYTES = saved_max
 
-    r = admin_c.post("/soundboard/upload", headers={"Host": LAN},
+    r = admin_c.post("/soundboard/upload", headers=HOME,
                      data={"clip": (io.BytesIO(b"RIFFdata"), "Nice Clip!.wav")},
                      content_type="multipart/form-data")
     check("a valid upload is accepted", r.status_code == 201, r.status_code)
@@ -1009,7 +1008,7 @@ def main():
           livecam.soundboard_clips())
 
     # --- rename, browser preview, and save-without-playing ---
-    r = admin_c.post("/soundboard/Nice_Clip.wav/rename", headers={"Host": LAN},
+    r = admin_c.post("/soundboard/Nice_Clip.wav/rename", headers=HOME,
                      json={"label": "Hamster Taunt"})
     ids = [c["id"] for c in livecam.soundboard_clips()]
     check("rename gives the clip its new name",
@@ -1017,7 +1016,7 @@ def main():
     check("rename keeps the original extension, not one from the label",
           all(i.endswith(".wav") for i in ids), ids)
 
-    r = admin_c.post("/soundboard/Hamster_Taunt.wav/rename", headers={"Host": LAN},
+    r = admin_c.post("/soundboard/Hamster_Taunt.wav/rename", headers=HOME,
                      json={"label": "evil.sh"})
     ids = [c["id"] for c in livecam.soundboard_clips()]
     check("a label with a foreign extension cannot change the stored type",
@@ -1025,58 +1024,58 @@ def main():
           and not any(i.endswith(".sh") for i in ids), ids)
     livecam._rename_clip("evil.wav", "Hamster Taunt")
 
-    r = admin_c.post("/soundboard/Hamster_Taunt.wav/rename", headers={"Host": LAN},
+    r = admin_c.post("/soundboard/Hamster_Taunt.wav/rename", headers=HOME,
                      json={"label": "   "})
     check("rename refuses an empty name", r.status_code == 400, r.status_code)
-    r = admin_c.post("/soundboard/nope.wav/rename", headers={"Host": LAN},
+    r = admin_c.post("/soundboard/nope.wav/rename", headers=HOME,
                      json={"label": "x"})
     check("rename of a missing clip is a 404", r.status_code == 404, r.status_code)
-    r = part.post("/soundboard/Hamster_Taunt.wav/rename", headers={"Host": LAN},
+    r = part.post("/soundboard/Hamster_Taunt.wav/rename", headers=HOME,
                   json={"label": "x"})
     check("rename needs the elevated grant", r.status_code == 403, r.status_code)
 
     # Preview is the browser path: session-gated, and a real audio type so an
     # <audio> element will play it. Distinct from the token-gated go2rtc path.
-    r = admin_c.get("/soundboard/preview/Hamster_Taunt.wav", headers={"Host": LAN})
+    r = admin_c.get("/soundboard/preview/Hamster_Taunt.wav", headers=HOME)
     check("preview serves the clip to a logged-in browser",
           r.status_code == 200, r.status_code)
     check("preview sends a real audio content type",
           "audio/" in r.headers.get("Content-Type", ""), r.headers.get("Content-Type"))
     anon = app.test_client()
-    r = anon.get("/soundboard/preview/Hamster_Taunt.wav", headers={"Host": LAN})
+    r = anon.get("/soundboard/preview/Hamster_Taunt.wav", headers=HOME)
     check("preview is not open to anonymous callers",
           r.status_code in (302, 401, 403), r.status_code)
-    r = admin_c.get("/soundboard/preview/../../etc/passwd", headers={"Host": LAN})
+    r = admin_c.get("/soundboard/preview/../../etc/passwd", headers=HOME)
     check("preview refuses a traversing id", r.status_code in (400, 404), r.status_code)
 
     # Saving a recording must NOT play it -- that is the whole point of the
     # endpoint existing separately from /talk/<camera>/say.
-    r = admin_c.post("/soundboard/save", headers={"Host": LAN},
+    r = admin_c.post("/soundboard/save", headers=HOME,
                      data={"clip": (io.BytesIO(b"RIFFrec"), "recording.webm"),
                            "label": "My Voice"},
                      content_type="multipart/form-data")
     ids = [c["id"] for c in livecam.soundboard_clips()]
     check("a recording can be saved under a chosen name",
           r.status_code == 201 and "My_Voice.webm" in ids, ids)
-    r = part.post("/soundboard/save", headers={"Host": LAN},
+    r = part.post("/soundboard/save", headers=HOME,
                   data={"clip": (io.BytesIO(b"RIFFrec"), "recording.webm")},
                   content_type="multipart/form-data")
     check("saving a recording needs the elevated grant", r.status_code == 403, r.status_code)
-    admin_c.delete("/soundboard/My_Voice.webm", headers={"Host": LAN})
+    admin_c.delete("/soundboard/My_Voice.webm", headers=HOME)
     livecam._rename_clip("Hamster_Taunt.wav", "Nice Clip")
 
-    r = admin_c.delete("/soundboard/Nice_Clip.wav", headers={"Host": LAN})
+    r = admin_c.delete("/soundboard/Nice_Clip.wav", headers=HOME)
     check("delete removes only the targeted clip",
           r.status_code == 200
           and [c["id"] for c in livecam.soundboard_clips()] == ["hello.wav"],
           livecam.soundboard_clips())
-    r = admin_c.delete("/soundboard/hello.wav/../../etc/passwd", headers={"Host": LAN})
+    r = admin_c.delete("/soundboard/hello.wav/../../etc/passwd", headers=HOME)
     check("delete refuses a traversing id", r.status_code in (400, 404), r.status_code)
 
     # Volume is clamped server-side; the slider's range is a UI hint, not a
     # guarantee, since the request is trivially forgeable.
     for bad in (-5, 101, "loud", None):
-        r = part.post("/talk/the-boiz/volume", json={"volume": bad}, headers={"Host": LAN})
+        r = part.post("/talk/the-boiz/volume", json={"volume": bad}, headers=HOME)
         check(f"volume {bad!r} is refused", r.status_code == 400, r.status_code)
 
     # Which go2rtc stream carries the speaker is NOT fixed: the camera has one
@@ -1192,7 +1191,7 @@ def main():
           ">HD</button>" in page and ">SD</button>" in page and "Quality:" in page)
     check("the WAN hostname opens cameras in SD by default",
           'let preferredQuality = "sub";' in page)
-    lan_page = session_probe.get("/", headers={"Host": LAN}).get_data(as_text=True)
+    lan_page = session_probe.get("/", headers=HOME).get_data(as_text=True)
     check("the LAN hostname opens cameras in HD by default",
           'let preferredQuality = "full";' in lan_page)
     check("the full-screen bar has a data-left badge", 'id="overlayLeft"' in page)
@@ -1203,18 +1202,18 @@ def main():
     # cert caused) forgets every token; the page used to reload and drop out
     # of full screen. It now swaps in a fresh token from /api/token.
     renew_c = app.test_client()
-    renew_c.post("/login", data={"username": "admin", "password": PASSWORD}, headers={"Host": LAN})
-    page = renew_c.get("/", headers={"Host": LAN}).get_data(as_text=True)
+    renew_c.post("/login", data={"username": "admin", "password": PASSWORD}, headers=HOME)
+    page = renew_c.get("/", headers=HOME).get_data(as_text=True)
     old_token = re.search(r'let TOKEN = "([^"]+)"', page).group(1)
     with livecam._sessions_lock:
         livecam._live_sessions.pop(old_token)  # what a restart does
-    r = renew_c.post("/api/heartbeat", json={"token": old_token}, headers={"Host": LAN})
+    r = renew_c.post("/api/heartbeat", json={"token": old_token}, headers=HOME)
     check("a forgotten token answers 410 (not a crash, not ok)", r.status_code == 410, r.status_code)
-    r = renew_c.post("/api/token", json={"old": old_token}, headers={"Host": LAN})
+    r = renew_c.post("/api/token", json={"old": old_token}, headers=HOME)
     new_token = (r.json or {}).get("token")
     check("/api/token hands back a fresh token",
           r.status_code == 200 and new_token and new_token != old_token, r.status_code)
-    r = renew_c.post("/api/heartbeat", json={"token": new_token}, headers={"Host": LAN})
+    r = renew_c.post("/api/heartbeat", json={"token": new_token}, headers=HOME)
     check("the fresh token is live", r.status_code == 200, r.status_code)
     rows = livecam.audit_rows([old_token, new_token])
     check("the visit's audit row moved to the new token (still one visit)",
@@ -1225,15 +1224,15 @@ def main():
     check("the LAN page never prompts", "const IDLE_MS = 0 * 1000" in page)
 
     # --- LAN stays logged in while watching ---
-    with renew_c.session_transaction(base_url=f"http://{LAN}") as sess:
+    with renew_c.session_transaction(base_url=f"http://{PUB}") as sess:
         sess["login_at"] = time.time() - 23 * 3600
-    renew_c.post("/api/heartbeat", json={"token": new_token, "watching": False}, headers={"Host": LAN})
-    with renew_c.session_transaction(base_url=f"http://{LAN}") as sess:
+    renew_c.post("/api/heartbeat", json={"token": new_token, "watching": False}, headers=HOME)
+    with renew_c.session_transaction(base_url=f"http://{PUB}") as sess:
         unchanged = sess["login_at"]
     check("a LAN beat with nothing playing doesn't extend the login",
           time.time() - unchanged > 22 * 3600, unchanged)
-    renew_c.post("/api/heartbeat", json={"token": new_token, "watching": True}, headers={"Host": LAN})
-    with renew_c.session_transaction(base_url=f"http://{LAN}") as sess:
+    renew_c.post("/api/heartbeat", json={"token": new_token, "watching": True}, headers=HOME)
+    with renew_c.session_transaction(base_url=f"http://{PUB}") as sess:
         slid = sess["login_at"]
     check("a LAN beat while watching slides the 24h login forward", time.time() - slid < 5, slid)
 
@@ -1267,7 +1266,7 @@ def main():
     check("so does terminating one",
           nosy.post(f"/api/sessions/{phone_token}/terminate", headers={"Host": PUB}).status_code == 403)
 
-    r = renew_c.get("/api/sessions", headers={"Host": LAN})
+    r = renew_c.get("/api/sessions", headers=HOME)
     listed = {s["token"]: s for s in (r.json or [])}
     ph = listed.get(phone_token, {})
     check("active sessions lists the phone with device, route and what it's watching",
@@ -1276,10 +1275,10 @@ def main():
     check("the caller's own page is marked as this browser",
           listed.get(new_token, {}).get("self") is True and ph.get("self") is False)
 
-    r = renew_c.post(f"/api/sessions/{phone_token}/terminate", headers={"Host": LAN})
+    r = renew_c.post(f"/api/sessions/{phone_token}/terminate", headers=HOME)
     check("terminate succeeds", r.status_code == 200, r.status_code)
     check("the terminated page is gone from active sessions",
-          phone_token not in {s["token"] for s in renew_c.get("/api/sessions", headers={"Host": LAN}).json})
+          phone_token not in {s["token"] for s in renew_c.get("/api/sessions", headers=HOME).json})
     r = phone.post("/api/heartbeat", json={"token": phone_token}, headers={"Host": PUB})
     check("the terminated device is told it was ended (not just logged out)",
           r.status_code == 403 and (r.json or {}).get("terminated") is True, (r.status_code, r.data[:80]))
@@ -1289,7 +1288,7 @@ def main():
     check("reloading sends the terminated device to the login page",
           r.status_code == 302 and "/login" in r.headers["Location"], r.status_code)
     check("other devices on the same account keep working",
-          renew_c.post("/api/heartbeat", json={"token": new_token}, headers={"Host": LAN}).status_code == 200
+          renew_c.post("/api/heartbeat", json={"token": new_token}, headers=HOME).status_code == 200
           and pub_c.post("/api/heartbeat", json={"token": pub_token}, headers={"Host": PUB}).status_code == 200)
     row = livecam.audit_rows([phone_token]).get(phone_token, {})
     check("the audit history records who ended it", row.get("terminated_by") == "admin", row)
@@ -1301,62 +1300,10 @@ def main():
     check("logging in again after termination works (new session id)",
           phone.get("/", headers={"Host": PUB}).status_code == 200)
 
-    # --- LAN switch: ping, handoff ---
-    fresh = app.test_client()
-    r = fresh.get("/api/ping", headers={"Host": LAN})
-    check("/api/ping answers without a session", r.status_code == 204, r.status_code)
-    check("/api/ping allows the public origin cross-origin",
-          r.headers.get("Access-Control-Allow-Origin") == f"https://{PUB}",
-          r.headers.get("Access-Control-Allow-Origin"))
-    check("/api/ping carries no body", r.data == b"", r.data[:40])
-
-    session_c = app.test_client()
-    session_c.post("/login", data={"username": "admin", "password": PASSWORD},
-                   headers={"Host": PUB})
-    r = session_c.post("/api/handoff", headers={"Host": PUB})
-    check("handoff token minted for a logged-in user", r.status_code == 200, r.status_code)
-    handoff = r.json["token"]
-
-    r = app.test_client().post("/api/handoff", headers={"Host": PUB})
-    check("handoff refused without a session", r.status_code == 401, r.status_code)
-
-    # The point of the whole mechanism: arrive on the other hostname already
-    # logged in, without widening the session cookie to every app on the domain.
-    arriving = app.test_client()
-    r = arriving.get(f"/handoff?t={handoff}", headers={"Host": LAN})
-    check("handoff establishes a session on the LAN host",
-          r.status_code == 302 and r.headers["Location"] == "/", r.headers.get("Location"))
-    r = arriving.get("/", headers={"Host": LAN})
-    check("handed-off session can load the dashboard", r.status_code == 200, r.status_code)
-
-    replay = app.test_client()
-    r = replay.get(f"/handoff?t={handoff}", headers={"Host": LAN})
-    check("a handoff token cannot be replayed",
-          r.status_code == 302 and "/login" in r.headers["Location"], r.headers.get("Location"))
-
-    r = app.test_client().get("/handoff?t=not-a-real-token", headers={"Host": LAN})
-    check("a forged handoff token is refused",
-          r.status_code == 302 and "/login" in r.headers["Location"], r.headers.get("Location"))
-
-    expired = livecam._handoff_serializer().dumps({"user": "admin", "login_at": time.time()})
-    saved, livecam.HANDOFF_MAX_AGE_SECONDS = livecam.HANDOFF_MAX_AGE_SECONDS, -1
-    r = app.test_client().get(f"/handoff?t={expired}", headers={"Host": LAN})
-    livecam.HANDOFF_MAX_AGE_SECONDS = saved
-    check("an expired handoff token is refused",
-          r.status_code == 302 and "/login" in r.headers["Location"], r.headers.get("Location"))
-
-    # Signed by this app's secret, but naming someone since removed.
-    ghost = livecam._handoff_serializer().dumps(
-        {"user": "deleted-user", "login_at": time.time()})
-    r = app.test_client().get(f"/handoff?t={ghost}", headers={"Host": LAN})
-    check("handoff for a user no longer in permissions.yml is refused",
-          r.status_code == 302 and "/login" in r.headers["Location"], r.headers.get("Location"))
-
-    # Tokens minted before the 24h change carried a bare username.
-    old_format = livecam._handoff_serializer().dumps("admin")
-    r = app.test_client().get(f"/handoff?t={old_format}", headers={"Host": LAN})
-    check("an old-format handoff token is refused",
-          r.status_code == 302 and "/login" in r.headers["Location"], r.headers.get("Location"))
+    # --- the old two-hostname switch is gone ---
+    for path in ("/api/ping", "/handoff?t=x"):
+        r = app.test_client().get(path, headers={"Host": PUB})
+        check(f"{path} no longer exists", r.status_code == 404, r.status_code)
 
     # --- a login is remembered for 24 hours, counted from the login ---
     remembered = app.test_client()
@@ -1375,13 +1322,6 @@ def main():
     check("ordinary requests do not re-issue (and so extend) the cookie",
           "Set-Cookie" not in r.headers, r.headers.get("Set-Cookie"))
 
-    r = remembered.post("/api/handoff", headers={"Host": PUB})
-    carried = app.test_client()
-    carried.get(f"/handoff?t={r.json['token']}", headers={"Host": LAN})
-    with carried.session_transaction(base_url=f"http://{LAN}") as sess:
-        check("a handoff keeps the original login time",
-              sess.get("login_at") == login_at, sess.get("login_at"))
-
     with remembered.session_transaction(base_url=f"http://{PUB}") as sess:
         sess["login_at"] = time.time() - 25 * 3600
     r = remembered.get("/", headers={"Host": PUB, "Accept": "text/html"})
@@ -1395,22 +1335,14 @@ def main():
     check("a pre-24h session with no login time must log in again",
           r.status_code == 302 and "/login" in r.headers["Location"], r.headers.get("Location"))
 
-    # The switch offer must never appear on the host it would send you to.
-    r = session_c.get("/", headers={"Host": PUB})
-    check("LAN switch offer rendered on the public hostname",
-          "lanToast" in r.get_data(as_text=True))
-    lan_c = app.test_client()
-    lan_c.post("/login", data={"username": "admin", "password": PASSWORD},
-               headers={"Host": LAN})
-    r = lan_c.get("/", headers={"Host": LAN})
-    # Assert we are looking at a real dashboard, not a login redirect --
-    # otherwise "no toast here" is true for the wrong reason.
-    check("LAN dashboard renders for a LAN-authenticated session",
-          r.status_code == 200 and "lanToast" not in r.get_data(as_text=True),
-          r.status_code)
+    # One address means one login: a session made at home works outside.
+    roamer = app.test_client()
+    roamer.post("/login", data={"username": "admin", "password": PASSWORD}, headers=HOME)
+    r = roamer.get("/", headers={"Host": PUB})
+    check("a login made at home carries over outside", r.status_code == 200, r.status_code)
     r = app.test_client().get("/login", headers={"Host": PUB})
-    check("login page offers the switch too",
-          "lanToast" in r.get_data(as_text=True))
+    check("connection label loaded on the login page",
+          "/__route/banner.js" in r.get_data(as_text=True))
 
     guesser = app.test_client()
     headers = {"Host": PUB, "X-Forwarded-For": "203.0.113.9"}
@@ -1433,7 +1365,7 @@ def main():
     # dead click handlers and a frozen usage counter, because none of the
     # code after it ever ran. These are cheap static checks for exactly the
     # mistakes that kill the script wholesale.
-    dash = admin_c.get("/", headers={"Host": LAN}).get_data(as_text=True)
+    dash = admin_c.get("/", headers=HOME).get_data(as_text=True)
     inline = re.search(r"<script>(.*)</script>", dash, re.S)
     check("dashboard ships an inline script", inline is not None)
     if inline:
@@ -1454,8 +1386,8 @@ def main():
                   (js.count(open_ch), js.count(close_ch)))
         # Every element the script grabs must exist somewhere in the markup.
         # Checked against the TEMPLATE, not this rendered page: several
-        # elements (the home banner, the LAN switch) only appear on one
-        # hostname, and the template holds every branch.
+        # elements only appear for some
+        # viewers, and the template holds every branch.
         with open(os.path.join(REPO, "templates", "index.html"), encoding="utf-8") as f:
             template_src = f.read()
         for el in sorted(set(re.findall(r"getElementById\('([^']+)'\)", js))):
@@ -1524,10 +1456,10 @@ def main():
     # The player asks before climbing back from SD to HD. "Ready" means the
     # camera's HD feed is arriving at go2rtc and an HD slot is free.
     hd_c = app.test_client()
-    hd_c.post("/login", data={"username": "admin", "password": PASSWORD}, headers={"Host": LAN})
-    r = app.test_client().get("/api/hd-ready?camera=the-boiz", headers={"Host": LAN})
+    hd_c.post("/login", data={"username": "admin", "password": PASSWORD}, headers=HOME)
+    r = app.test_client().get("/api/hd-ready?camera=the-boiz", headers=HOME)
     check("hd-ready requires login", r.status_code == 401, r.status_code)
-    r = hd_c.get("/api/hd-ready?camera=not-a-camera", headers={"Host": LAN})
+    r = hd_c.get("/api/hd-ready?camera=not-a-camera", headers=HOME)
     check("hd-ready refuses a camera the user can't see", r.status_code == 403, r.status_code)
 
     class FakeStatus:
@@ -1559,7 +1491,7 @@ def main():
 
         def ask():
             livecam._hd_samples.clear()
-            return hd_c.get("/api/hd-ready?camera=the-boiz", headers={"Host": LAN}).get_json()
+            return hd_c.get("/api/hd-ready?camera=the-boiz", headers=HOME).get_json()
 
         info = ask()
         check("hd-ready: ready while the camera's HD feed is flowing", info["ready"] is True, info)
@@ -1587,9 +1519,9 @@ def main():
               info["ready"] is False and info["slots_free"] == 0, info)
         # Polls a second apart share one go2rtc call.
         livecam._hd_samples.clear()
-        hd_c.get("/api/hd-ready?camera=the-boiz", headers={"Host": LAN})
+        hd_c.get("/api/hd-ready?camera=the-boiz", headers=HOME)
         before = len(asked)
-        hd_c.get("/api/hd-ready?camera=the-boiz", headers={"Host": LAN})
+        hd_c.get("/api/hd-ready?camera=the-boiz", headers=HOME)
         check("hd-ready caches its go2rtc sample briefly", len(asked) == before, len(asked) - before)
     finally:
         livecam.requests.get, livecam.time.sleep = real_get, real_sleep
@@ -1608,24 +1540,24 @@ def main():
         stats = {"camera": "the-boiz", "quality": "full", "width": 2960, "height": 1668,
                  "age_s": 3600, "drift": 0.9999, "ahead": 0.42, "waits": 3, "fps": 29.9,
                  "buffered_ms": 1.25, "events": "glitch,sd_stall", "ua": 'Firefox"\n<x>'}
-        r = app.test_client().post("/api/player-stats", json=stats, headers={"Host": LAN})
+        r = app.test_client().post("/api/player-stats", json=stats, headers=HOME)
         check("player-stats requires login", r.status_code == 401, r.status_code)
         livecam._player_stats_last.clear()
-        r = hd_c.post("/api/player-stats", json=dict(stats, camera="not-a-camera"), headers={"Host": LAN})
+        r = hd_c.post("/api/player-stats", json=dict(stats, camera="not-a-camera"), headers=HOME)
         check("player-stats refuses a camera the user can't see", r.status_code == 403, r.status_code)
-        r = hd_c.post("/api/player-stats", data="nope", headers={"Host": LAN, "Content-Type": "application/json"})
+        r = hd_c.post("/api/player-stats", data="nope", headers={**HOME, "Content-Type": "application/json"})
         check("player-stats refuses a body that isn't a JSON object", r.status_code == 400, r.status_code)
         r = hd_c.post("/api/player-stats", data="x" * 5000,
-                      headers={"Host": LAN, "Content-Type": "application/json"})
+                      headers={**HOME, "Content-Type": "application/json"})
         check("player-stats refuses oversized reports", r.status_code == 413, r.status_code)
-        r = hd_c.post("/api/player-stats", json=stats, headers={"Host": LAN})
+        r = hd_c.post("/api/player-stats", json=stats, headers=HOME)
         line = next((l for l in logged if l.startswith("player-stats ")), "")
         check("player-stats logs one line with the numbers", r.status_code == 200
               and "camera=the-boiz" in line and "quality=full" in line and "drift=0.9999" in line
               and "buffered_ms=1.25" in line and "events=glitch,sd_stall" in line, line)
         check("player-stats strips quotes, newlines and markup from the user agent",
               '"' not in line.split("ua=", 1)[1][1:-1] and "\n" not in line and "<" not in line, line)
-        r = hd_c.post("/api/player-stats", json=stats, headers={"Host": LAN})
+        r = hd_c.post("/api/player-stats", json=stats, headers=HOME)
         check("player-stats is rate-limited per user", r.status_code == 429, r.status_code)
     finally:
         livecam.log.removeHandler(handler)
