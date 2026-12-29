@@ -542,6 +542,39 @@ def main():
     check("/api/usage reports the counter",
           r.status_code == 200 and r.json["bytes"] == after,
           r.json if r.status_code == 200 else r.status_code)
+    check("/api/usage has no account figure without EGRESS_PROM_URL",
+          r.status_code == 200 and r.json["account_bytes"] is None,
+          r.json if r.status_code == 200 else r.status_code)
+
+    # Account-wide figure from Prometheus (the homelab egress tracker).
+    class _PromReply:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"data": {"result": [{"value": [0, "53687091200"]}]}}
+
+    _old_url, _old_get = livecam.EGRESS_PROM_URL, livecam.requests.get
+    livecam.EGRESS_PROM_URL = "http://prom.test/prometheus"
+    livecam._account_egress_cache.update(at=0.0, value=None)
+    livecam.requests.get = lambda *a, **k: _PromReply()
+    try:
+        r = c.get("/api/usage", headers={"Host": PUB})
+        check("/api/usage reports the account figure and bases 'remaining' on it",
+              r.json["account_bytes"] == 50 * 1024 ** 3
+              and r.json["remaining_bytes"] == livecam.FREE_TIER_BYTES - 50 * 1024 ** 3,
+              r.json)
+
+        def _boom(*a, **k):
+            raise OSError("prometheus down")
+        livecam.requests.get = _boom
+        livecam._account_egress_cache.update(at=0.0, value=None)
+        r = c.get("/api/usage", headers={"Host": PUB})
+        check("an unreachable Prometheus falls back to the camera counter",
+              r.json["account_bytes"] is None and r.json["bytes"] == after, r.json)
+    finally:
+        livecam.EGRESS_PROM_URL, livecam.requests.get = _old_url, _old_get
+        livecam._account_egress_cache.update(at=0.0, value=None)
 
     # --- live per-connection byte counter (2026-08) ---
     # _record_stream_bytes()/_stream_bytes_for() are exercised directly here,

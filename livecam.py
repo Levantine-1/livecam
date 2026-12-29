@@ -239,6 +239,40 @@ _full_streams = set()
 EGRESS_DB = os.environ.get("EGRESS_DB", "/app/data/egress.db")
 FREE_TIER_BYTES = int(os.environ.get("FREE_TIER_BYTES", str(100 * 1024 ** 3)))
 
+# The account's *real* month-to-date egress, when known: the homelab's
+# egress tracker (ansible roles/applications/monitoring/files/
+# egress-tracker.py) accumulates the AWS bastion's network transmit counter
+# -- everything the public edge sends, every site and Immich uploads included
+# -- and publishes it to Prometheus as aws_egress_month_bytes. The meter
+# shows that against the free allowance, with this app's own camera count as
+# a breakdown. Unset or unreachable, the meter falls back to camera traffic
+# only, labelled as such.
+EGRESS_PROM_URL = os.environ.get("EGRESS_PROM_URL", "").rstrip("/")
+ACCOUNT_EGRESS_TTL = 60
+_account_egress_cache = {"at": 0.0, "value": None}
+_account_egress_lock = threading.Lock()
+
+
+def account_egress_this_month():
+    """Bytes the whole AWS edge sent this month, or None if unknown."""
+    if not EGRESS_PROM_URL:
+        return None
+    with _account_egress_lock:
+        if time.time() - _account_egress_cache["at"] < ACCOUNT_EGRESS_TTL:
+            return _account_egress_cache["value"]
+        value = None
+        try:
+            r = requests.get(f"{EGRESS_PROM_URL}/api/v1/query",
+                             params={"query": "max(aws_egress_month_bytes)"}, timeout=2)
+            r.raise_for_status()
+            result = r.json()["data"]["result"]
+            if result:
+                value = int(float(result[0]["value"][1]))
+        except Exception:
+            log.warning("account egress lookup failed", exc_info=True)
+        _account_egress_cache.update(at=time.time(), value=value)
+        return value
+
 # Streaming video would otherwise mean an sqlite write every 64 KB chunk --
 # hundreds per second per viewer. Accumulate in memory and flush on size or
 # age, whichever comes first, plus unconditionally when a stream ends.
@@ -1125,12 +1159,15 @@ def renew_token():
 def usage():
     """Current month's public egress, for the dashboard meter to poll."""
     used = egress_this_month()
+    account = account_egress_this_month()
+    total = account if account is not None else used
     return jsonify(
         {
             "month": _current_month(),
             "bytes": used,
+            "account_bytes": account,
             "free_tier_bytes": FREE_TIER_BYTES,
-            "remaining_bytes": max(FREE_TIER_BYTES - used, 0),
+            "remaining_bytes": max(FREE_TIER_BYTES - total, 0),
         }
     )
 
@@ -2458,6 +2495,7 @@ def dashboard():
         token=token,
         idle_prompt_seconds=idle_prompt,
         egress_bytes=used,
+        account_egress_bytes=account_egress_this_month(),
         free_tier_bytes=FREE_TIER_BYTES,
         # There is a session here, so switching hosts needs a handoff token;
         # the login page has none and needs none.

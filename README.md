@@ -181,18 +181,22 @@ for diagnosing long-session problems.
 
 ## Egress counter
 
-Bytes served **via the public hostname only** are counted and shown against
-AWS's 100 GB/month free tier. LAN traffic never leaves the house and is
-excluded, which is the whole point of the number.
+The meter shows the account's **real** AWS egress this month against the
+100 GB/month free tier, with this app's camera traffic as a breakdown:
+*"AWS data out this month: 23 GB of 100 GB free (cameras 2.1 GB)"*.
 
-- Stored in SQLite on a writable volume (`/opt/livecam/data`), keyed by UTC
-  `YYYY-MM`, so the month rolls over by arithmetic. Nothing is scheduled and
-  so nothing is missed if the container happens to be down on the 1st.
-- Accumulated in memory and flushed on size or age (and unconditionally when
-  a stream ends), rather than writing per 64 KB chunk.
-- Labelled *camera traffic via AWS*, not total account egress. Other
-  services on the host egress too, so this is a **lower bound** on the real
-  bill. Camera video dwarfs the rest here, which is what makes it useful.
+- The real figure comes from the homelab's egress tracker (ansible
+  `roles/applications/monitoring/files/egress-tracker.py`), which accumulates
+  the AWS bastion's network transmit counter per UTC month -- every site
+  behind the edge, and Immich uploads forwarded into the house -- and
+  publishes `aws_egress_month_bytes` to Prometheus. livecam queries it at
+  `EGRESS_PROM_URL` (cached 60s, 2s timeout).
+- If that is unset or unreachable, the meter falls back to camera traffic
+  only and is labelled *camera traffic via AWS*: a lower bound on the bill.
+- Camera traffic counts bytes served **via the public hostname only**; LAN
+  traffic never leaves the house. Stored in SQLite on a writable volume
+  (`/opt/livecam/data`), keyed by UTC `YYYY-MM`, accumulated in memory and
+  flushed on size or age (and when a stream ends).
 
 ## PTZ
 
@@ -247,6 +251,7 @@ its env vars, Vault-injected secrets and volumes are declared.
 | `CAMERAS_FILE` | PTZ-capable cameras and their ONVIF details (default `/app/config/cameras.yml`) -- empty until real hardware exists |
 | `CAMERA_USERNAME` / `CAMERA_PASSWORD` | Assumed-shared account for ONVIF, reusing the RTSP credentials already in Vault at `kv/data/cameras/amcrest` -- overridable per camera in `CAMERAS_FILE` |
 | `FLASK_SECRET_KEY` | Flask session secret -- from Vault, `kv/data/livecam/admin` |
+| `EGRESS_PROM_URL` | Prometheus base URL for the account-wide egress figure (`aws_egress_month_bytes`); unset = camera traffic only |
 | `EGRESS_DB` | SQLite path for the egress counter (default `/app/data/egress.db`) |
 | `FREE_TIER_BYTES` | Free-tier allowance the meter is drawn against (default 100 GB) |
 | `MAX_FULL_QUALITY_SESSIONS` | Concurrent full-res live viewers before extra ones are served the substream (default 4) |

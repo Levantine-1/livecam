@@ -144,12 +144,14 @@
 </div>
 {% endif %}
 
-<!-- Deliberately labelled "camera traffic", not "AWS egress": this counts
-     only what this app served over the public hostname. Other services on
-     the host egress too, so the real bill is at least this. Video dwarfs
-     everything else here, which is what makes the number worth showing. -->
+<!-- The account's real month-to-date AWS egress (every site, uploads
+     included, from the homelab's egress tracker via Prometheus), with this
+     app's own camera traffic as a breakdown. If that figure is unavailable
+     the meter falls back to camera traffic only and says so, since that is
+     a lower bound on the bill, not the bill. -->
 <div class="usage" id="usage"
-     data-bytes="{{ egress_bytes }}" data-free="{{ free_tier_bytes }}">
+     data-bytes="{{ egress_bytes }}" data-free="{{ free_tier_bytes }}"
+     data-account="{{ account_egress_bytes if account_egress_bytes is not none else '' }}">
   <span id="usageText">&mdash;</span>
   <div class="bar"><span id="usageBar" style="width:0"></span></div>
 </div>
@@ -1699,17 +1701,25 @@ const fmtBytes = b => {
   return `${n < 10 && i > 0 ? n.toFixed(1) : Math.round(n)} ${u[i]}`;
 };
 
-function renderUsage(bytes) {
+// cameraBytes: what this app served over the public hostname. accountBytes:
+// everything the AWS edge sent this month (null when unknown -- then the
+// meter shows camera traffic alone, labelled as such).
+function renderUsage(cameraBytes, accountBytes) {
+  const known = accountBytes !== null && accountBytes !== undefined && accountBytes !== '';
+  const bytes = known ? Number(accountBytes) : Number(cameraBytes);
   if (overlayLeftEl) overlayLeftEl.textContent = `${fmtBytes(Math.max(FREE_BYTES - bytes, 0))} left`;
   const pct = FREE_BYTES > 0 ? (bytes / FREE_BYTES) * 100 : 0;
-  usageText.textContent =
-    `Camera traffic via AWS this month: ${fmtBytes(bytes)} of ${fmtBytes(FREE_BYTES)} free `
-    + `(${pct < 0.1 && bytes > 0 ? '<0.1' : pct.toFixed(1)}%). Watching at home doesn't count.`;
+  const pctText = `${pct < 0.1 && bytes > 0 ? '<0.1' : pct.toFixed(1)}%`;
+  usageText.textContent = known
+    ? `AWS data out this month: ${fmtBytes(bytes)} of ${fmtBytes(FREE_BYTES)} free (${pctText}; `
+      + `cameras ${fmtBytes(cameraBytes)}). Watching at home doesn't count.`
+    : `Camera traffic via AWS this month: ${fmtBytes(bytes)} of ${fmtBytes(FREE_BYTES)} free `
+      + `(${pctText}). Watching at home doesn't count.`;
   usageBar.style.width = Math.min(pct, 100).toFixed(2) + '%';
   usageBar.className = pct >= 100 ? 'over' : pct >= 80 ? 'high' : '';
 }
 
-renderUsage(Number(usageEl.dataset.bytes));
+renderUsage(Number(usageEl.dataset.bytes), usageEl.dataset.account);
 
 // Refreshed on the heartbeat interval rather than continuously -- the
 // number only moves while someone is streaming, and they are the one
@@ -1717,7 +1727,7 @@ renderUsage(Number(usageEl.dataset.bytes));
 async function refreshUsage() {
   try {
     const r = await fetch('/api/usage');
-    if (r.ok) renderUsage((await r.json()).bytes);
+    if (r.ok) { const u = await r.json(); renderUsage(u.bytes, u.account_bytes); }
   } catch (e) { /* transient; next beat retries */ }
 }
 
