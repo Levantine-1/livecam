@@ -487,6 +487,84 @@ def sso_checks():
         livecam._sso_groups.clear()
 
 
+def home_switch_checks():
+    """At home on the AWS route: page requests from the house's public IP go
+    to the home address; nothing else does."""
+    house = "203.0.113.5"
+    state = {"answer": house + "\n", "fail": False, "calls": 0}
+
+    def fake_get(url, **kw):
+        assert url == livecam.HOUSE_IP_URL, url
+        state["calls"] += 1
+        if state["fail"]:
+            raise livecam.requests.ConnectionError("down")
+        return _FakeHTTP(200, None) if False else type("R", (), {
+            "text": state["answer"], "status_code": 200, "raise_for_status": lambda self: None})()
+
+    saved = (livecam.HOME_HOSTNAME, livecam.requests.get, dict(livecam._house_ip))
+    livecam.HOME_HOSTNAME = "livecam-lan.levantine.io"
+    livecam.requests.get = fake_get
+    livecam._house_ip.update(ip=None, checked=0.0)
+    page = {"Host": PUB, "Accept": "text/html"}
+    try:
+        c = app.test_client()
+        r = c.get("/live/the-boiz?x=1", headers={**page, "X-Forwarded-For": house})
+        check("switch: house IP on the AWS route goes to the home address, same path",
+              r.status_code == 302 and r.headers["Location"] == "https://livecam-lan.levantine.io/live/the-boiz?x=1",
+              (r.status_code, r.headers.get("Location")))
+        r = c.get("/", headers={**page, "X-Forwarded-For": "198.51.100.7"})
+        check("switch: anyone else stays (sent to sign in as before)",
+              "livecam-lan" not in r.headers.get("Location", ""), r.headers.get("Location"))
+        r = c.get("/", headers={**page, "X-Forwarded-For": house, "X-Homelab-Route": "home"})
+        check("switch: already on the home route -> no switch",
+              "livecam-lan" not in r.headers.get("Location", ""), r.headers.get("Location"))
+        r = c.get("/live/the-boiz?token=x", headers={"Host": PUB, "X-Forwarded-For": house})
+        check("switch: video (not a page) is never redirected", r.status_code == 401, r.status_code)
+        r = c.get("/auth/callback?state=x&code=y", headers={**page, "X-Forwarded-For": house})
+        check("switch: the sign-in callback is never redirected",
+              "livecam-lan" not in r.headers.get("Location", ""), r.status_code)
+        r = c.get("/", headers={**page, "Host": "livecam-lan.levantine.io", "X-Forwarded-For": house})
+        check("switch: no loop on the home address itself",
+              "livecam-lan.levantine.io/" not in r.headers.get("Location", "").replace("/login", ""),
+              r.headers.get("Location"))
+        calls = state["calls"]
+        c.get("/", headers={**page, "X-Forwarded-For": house})
+        check("switch: the house IP is cached, not looked up per request", state["calls"] == calls, state["calls"])
+        livecam._house_ip.update(ip=None, checked=0.0)
+        state["fail"] = True
+        r = c.get("/", headers={**page, "X-Forwarded-For": house})
+        check("switch: lookup failing -> nobody is switched",
+              "livecam-lan" not in r.headers.get("Location", ""), r.headers.get("Location"))
+        # An open page that comes home: the heartbeat tells it to move.
+        livecam._house_ip.update(ip=house, checked=time.time())
+        state["fail"] = False
+        hb = app.test_client()
+        hb.post("/login", data={"username": "admin", "password": PASSWORD},
+                headers={"Host": PUB, "X-Forwarded-For": "198.51.100.7"})
+        pg = hb.get("/", headers={"Host": PUB, "X-Forwarded-For": "198.51.100.7"}).get_data(as_text=True)
+        m = re.search(r'let TOKEN = "([^"]+)"', pg)
+        tok = m.group(1) if m else ""
+        check("switch: the page knows both addresses",
+              'const HOME_HOST = "livecam-lan.levantine.io"' in pg and 'const PUBLIC_HOST = "livecam.levantine.io"' in pg)
+        r = hb.post("/api/heartbeat", json={"token": tok}, headers={"Host": PUB, "X-Forwarded-For": "198.51.100.7"})
+        check("switch: heartbeat away from home -> no home_url", "home_url" not in r.get_json(), r.get_json())
+        r = hb.post("/api/heartbeat", json={"token": tok}, headers={"Host": PUB, "X-Forwarded-For": house})
+        check("switch: heartbeat from the house IP over AWS -> home_url",
+              r.get_json().get("home_url") == "https://livecam-lan.levantine.io", r.get_json())
+        r = hb.post("/api/heartbeat", json={"token": tok}, headers={"Host": PUB, "X-Forwarded-For": house,
+                                                                    "X-Homelab-Route": "home"})
+        check("switch: heartbeat on the home route -> no home_url", "home_url" not in r.get_json(), r.get_json())
+
+        livecam.HOME_HOSTNAME = ""
+        livecam._house_ip.update(ip=house, checked=time.time())
+        r = c.get("/", headers={**page, "X-Forwarded-For": house})
+        check("switch: HOME_HOSTNAME unset -> off", "livecam-lan" not in r.headers.get("Location", ""))
+    finally:
+        livecam.HOME_HOSTNAME, livecam.requests.get = saved[0], saved[1]
+        livecam._house_ip.clear()
+        livecam._house_ip.update(saved[2])
+
+
 def main():
     c = app.test_client()
 
@@ -1808,6 +1886,7 @@ def main():
 
     home_viewer_checks()
     sso_checks()
+    home_switch_checks()
 
     print()
     print("ALL PASS" if not failures else "FAILURES: " + ", ".join(failures))

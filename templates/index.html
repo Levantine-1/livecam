@@ -315,6 +315,16 @@ let TOKEN = {{ token | tojson }};
 // 0 on the LAN, where the page never asks "still watching?".
 const IDLE_MS = {{ idle_prompt_seconds }} * 1000;
 const BEAT_MS = 60000;
+// The home address (always local, whatever DNS the device uses) and the
+// public one. The server says when this page is at home but came through AWS;
+// on the home address, two heartbeats that can't reach anything mean the
+// device left the house, so the page moves to the public address.
+const HOME_HOST = {{ home_hostname | tojson }};
+const PUBLIC_HOST = {{ public_hostname | tojson }};
+let beatFailures = 0;
+function moveTo(host) {
+  location.replace('https://' + host + location.pathname + location.search);
+}
 
 const tiles = Array.from(document.querySelectorAll('#grid video'));
 const overlay = document.getElementById('overlay');
@@ -1627,14 +1637,26 @@ async function renewToken() {
 // One heartbeat. Returns 'ok', 'renewed' (token was replaced -- streams
 // need restarting on the new one), 'ended', or 'error'.
 async function postBeat() {
-  const r = await fetch('/api/heartbeat', {
-    method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({token: TOKEN, watching: isWatching()})
-  });
+  // A time limit, so a heartbeat to the home address from outside the house
+  // (where it can hang for minutes) fails and counts. Not AbortSignal.timeout:
+  // older phones lack it.
+  const ctl = new AbortController();
+  const limit = setTimeout(() => ctl.abort(), 10000);
+  let r;
+  try {
+    r = await fetch('/api/heartbeat', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({token: TOKEN, watching: isWatching()}), signal: ctl.signal
+    });
+  } finally { clearTimeout(limit); }
   if (r.status === 410) return (await renewToken()) ? 'renewed' : 'ended';
   if (r.status === 403) { showEnded(); return 'ended'; }
   // Login expired (24h on the public site) -- the login page brings them back.
   if (r.status === 401) { location.href = '/login?next=/'; return 'ended'; }
+  if (r.ok && HOME_HOST && location.hostname !== HOME_HOST) {
+    const body = await r.json().catch(() => ({}));
+    if (body.home_url) { moveTo(HOME_HOST); return 'ended'; }
+  }
   return r.ok ? 'ok' : 'error';
 }
 
@@ -1646,7 +1668,16 @@ async function sendBeat() {
   if (IDLE_MS > 0 && Date.now() - lastActive > IDLE_MS) return pauseAll();
   try {
     if ((await postBeat()) === 'renewed') restartView();
-  } catch (e) { /* transient; next beat retries */ }
+    beatFailures = 0;
+  } catch (e) {
+    // No answer at all (not an error status): offline, or between networks.
+    // On the home address, twice in a row means this device left the house.
+    beatFailures += 1;
+    if (HOME_HOST && PUBLIC_HOST && location.hostname === HOME_HOST && beatFailures >= 2
+        && navigator.onLine !== false) {
+      moveTo(PUBLIC_HOST);
+    }
+  }
 }
 
 function pauseAll() {

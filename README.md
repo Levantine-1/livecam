@@ -150,6 +150,25 @@ Relay) takes the external route even at home, and the label says so.
 `livecam-lan.levantine.io` is the older home-only name. The uptime probe and
 go2rtc's clip downloads still use it inside the lab.
 
+### At home but on the AWS route: switch to the home address
+
+Split DNS only works when the device asks the router. Browser secure DNS,
+Android Private DNS, iCloud Private Relay or a cache from outside give the
+public address even at home -- video then crosses AWS (egress) and gets the
+public route's idle prompts. So livecam also checks where a visitor really is:
+
+- it learns the house's public IP (`HOUSE_IP_URL`, from inside the lab, every
+  `HOUSE_IP_REFRESH_SECONDS`);
+- a page request through AWS from that IP is redirected to `HOME_HOSTNAME`
+  (`livecam-lan.levantine.io`, whose *public* DNS record is service's home
+  address, so any DNS works), same path;
+- an open page notices too: the heartbeat reply carries `home_url` and the page
+  moves itself; and on the home address, two heartbeats with no answer at all
+  (the phone left the house) move it to `PUBLIC_HOSTNAME`.
+
+The sign-in round trip and video requests are never redirected. Unset
+`HOME_HOSTNAME` turns it off.
+
 ## Audit log
 
 `/audit` lists every visit to the live view over the last 30 days: when, which

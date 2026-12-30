@@ -144,6 +144,23 @@ TALK_MIN_GAP_SECONDS = float(os.environ.get("TALK_MIN_GAP_SECONDS", "1.5"))
 # value the client sent (ansible: homelab-route.conf.j2 and the vhosts).
 ROUTE_HEADER = "X-Homelab-Route"
 
+# At home but on the AWS route (2026-12-30): a device with its own DNS
+# (browser secure DNS, Android Private DNS, iCloud Private Relay) or a stale
+# cache gets the public address even on the home Wi-Fi, so its video crosses
+# AWS -- egress, and the idle "resume" prompts of the public route. A page
+# request that arrives that way from the house's own public IP is sent to
+# HOME_HOSTNAME instead: a name whose *public* DNS record is service's home
+# address, so it works whatever DNS the device uses. The house IP is learned
+# from inside (HOUSE_IP_URL answers with the address the lab's traffic leaves
+# from), so a new Comcast address is picked up within HOUSE_IP_REFRESH_SECONDS.
+# Unset HOME_HOSTNAME = off.
+HOME_HOSTNAME = os.environ.get("HOME_HOSTNAME", "")
+# The public name, where a page on HOME_HOSTNAME goes when the home address
+# stops answering (the phone left the house with the page open).
+PUBLIC_HOSTNAME = os.environ.get("PUBLIC_HOSTNAME", "livecam.levantine.io")
+HOUSE_IP_URL = os.environ.get("HOUSE_IP_URL", "https://checkip.amazonaws.com")
+HOUSE_IP_REFRESH_SECONDS = int(os.environ.get("HOUSE_IP_REFRESH_SECONDS", "600"))
+
 # A full-resolution viewer costs ~7 Mbps (~2.95 GB/hour). Past this many
 # *concurrent full-quality* streams the home uplink, not the CPU, becomes
 # the limit -- roughly 70 Mbps at ten viewers, more than many connections
@@ -940,6 +957,59 @@ def oidc_callback():
     return redirect(pending["next"])
 
 
+# --------------------------------------------------------------------------
+# At home on the AWS route: switch to the home address
+# --------------------------------------------------------------------------
+_house_ip = {"ip": None, "checked": 0.0}
+_house_ip_lock = threading.Lock()
+# Never redirected: the sign-in round trip (its state lives in this host's
+# cookie) and anything that isn't a page.
+_NO_HOME_SWITCH = ("/auth/callback", "/login/sso")
+
+
+def house_ip():
+    """The house's public IP, re-learned every HOUSE_IP_REFRESH_SECONDS. A
+    failed lookup keeps the last answer (None = don't switch anyone)."""
+    with _house_ip_lock:
+        if time.time() - _house_ip["checked"] < HOUSE_IP_REFRESH_SECONDS:
+            return _house_ip["ip"]
+        _house_ip["checked"] = time.time()
+    try:
+        r = requests.get(HOUSE_IP_URL, timeout=5)
+        r.raise_for_status()
+        ip = r.text.strip()
+        if re.fullmatch(r"[0-9.]{7,15}|[0-9a-fA-F:]{2,39}", ip):
+            with _house_ip_lock:
+                if ip != _house_ip["ip"]:
+                    log.info("house public IP is %s", ip)
+                _house_ip["ip"] = ip
+    except requests.RequestException:
+        log.warning("house IP lookup failed; keeping %s", _house_ip["ip"])
+    return _house_ip["ip"]
+
+
+def at_home_on_aws_route():
+    """This request came the long way: through AWS, from the house's own IP."""
+    if not HOME_HOSTNAME or not is_public_request():
+        return False
+    home = house_ip()
+    return bool(home) and _client_ip() == home
+
+
+@app.before_request
+def switch_home_devices_to_home_address():
+    if not HOME_HOSTNAME or request.method != "GET" or not is_public_request():
+        return None
+    if request.path in _NO_HOME_SWITCH or request.host.split(":")[0] == HOME_HOSTNAME:
+        return None
+    if "text/html" not in request.headers.get("Accept", ""):
+        return None
+    if not at_home_on_aws_route():
+        return None
+    log.info("home device on the AWS route, switching to %s path=%s", HOME_HOSTNAME, request.path)
+    return redirect(f"https://{HOME_HOSTNAME}{request.full_path.rstrip('?')}", code=302)
+
+
 def _client_ip():
     forwarded = request.headers.get("X-Forwarded-For", "")
     return forwarded.split(",")[0].strip() or request.remote_addr or "unknown"
@@ -1241,6 +1311,9 @@ def heartbeat():
         session["login_at"] = now
     watched = min(gap, AUDIT_MAX_BEAT_GAP_SECONDS) if watching else 0
     audit_flush(token, watched)
+    if at_home_on_aws_route():
+        # An open page that came home: it moves itself to the home address.
+        return jsonify({"ok": True, "home_url": f"https://{HOME_HOSTNAME}"})
     return jsonify({"ok": True})
 
 
@@ -2623,6 +2696,8 @@ def dashboard():
         egress_bytes=used,
         account_egress_bytes=account_egress_this_month(),
         free_tier_bytes=FREE_TIER_BYTES,
+        home_hostname=HOME_HOSTNAME,
+        public_hostname=PUBLIC_HOSTNAME,
     )
 
 
