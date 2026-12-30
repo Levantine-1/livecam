@@ -48,6 +48,30 @@ What this app adds on top of the backends:
 - **PTZ control**, for cameras that support it -- talking straight to the
   camera over ONVIF, described below.
 
+## Sign-in through Authentik
+
+Most people sign in with **"Sign in with Levantine"**: Authentik
+(auth.levantine.io), with a passkey, and one sign-in for every home app. It's
+the standard OIDC authorization-code flow with PKCE, written with `requests`
+(`/login/sso` → Authentik → `/auth/callback`). What a person may do comes from
+their Authentik groups:
+
+| Group | Grants |
+|---|---|
+| `admins` | every camera, sound, PTZ, talk, recordings (Frigate) and the audit log |
+| `cam-<camera>` | watch that camera (names as in `permissions.yml`) |
+| `cam-audio` | sound on the cameras they may watch |
+| `cam-ptz` | PTZ and talk on them (the camera must also declare it in `cameras.yml`) |
+
+Groups are read at sign-in; a change in Authentik applies at the next sign-in.
+No groups claim means no access. Configuration: `OIDC_ISSUER`,
+`OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` (unset = password form only). The
+Authentik side is in the ansible repo (`roles/applications/authentik/files/
+blueprints/40-apps.yaml`, provider `livecam`).
+
+The password form is still there, folded away under "Use a livecam account
+instead", for the accounts below -- the break-glass admin above all.
+
 ## Accounts
 
 **One login per person.** livecam authenticates, and Frigate's own login is

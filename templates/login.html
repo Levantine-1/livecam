@@ -22,6 +22,12 @@
   button:hover { background:#3b7ee4; }
   .error { margin:0 0 1rem; padding:.55rem .7rem; border-radius:6px; font-size:.85rem;
            background:#3a1e22; border:1px solid #5c2b31; color:#ffb4bb; }
+  a.sso { display:block; text-align:center; text-decoration:none; padding:.75rem 1rem;
+          font-size:1rem; border-radius:6px; background:#2f6fd0; color:#fff; }
+  a.sso:hover { background:#3b7ee4; }
+  details { margin-top:1.25rem; font-size:.85rem; color:#9aa3b2; }
+  details summary { cursor:pointer; margin-bottom:.9rem; }
+  details button { background:#3a3f4b; }
 </style>
 </head>
 <body>
@@ -29,16 +35,27 @@
   <h1>livecam</h1>
   {% if error %}<p class="error">{{ error }}</p>{% endif %}
   <input type="hidden" name="next" value="{{ next }}">
+  {% if sso %}
+  <!-- Everyone signs in through Authentik (auth.levantine.io): passkey, and
+       one sign-in for every home app. The form below is for the livecam
+       accounts in permissions.yml (break-glass). -->
+  <a class="sso" href="{{ url_for('login_sso', next=next) }}">Sign in with Levantine</a>
+  <details{% if error and local_error %} open{% endif %}>
+    <summary>Use a livecam account instead</summary>
+  {% endif %}
   <label>Username
-    <!-- autofocus plus autocomplete hints so password managers on phones
-         fill this the way they fill any other login. -->
+    <!-- autocomplete hints so password managers on phones fill this the
+         way they fill any other login. -->
     <input name="username" autocomplete="username" autocapitalize="none"
-           autocorrect="off" spellcheck="false" autofocus required>
+           autocorrect="off" spellcheck="false"{% if not sso %} autofocus{% endif %} required>
   </label>
   <label>Password
     <input name="password" type="password" autocomplete="current-password" required>
   </label>
   <button type="submit">Sign in</button>
+  {% if sso %}
+  </details>
+  {% endif %}
 </form>
 <script src="/__route/banner.js" defer></script>
 </body>

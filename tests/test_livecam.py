@@ -320,6 +320,173 @@ def home_viewer_checks():
             f.write(original)
 
 
+class _FakeHTTP:
+    def __init__(self, status_code, payload):
+        self.status_code, self._payload = status_code, payload
+        self.text = str(payload)
+
+    def json(self):
+        return self._payload
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise livecam.requests.HTTPError(self.status_code)
+
+
+def sso_checks():
+    """Sign-in through Authentik (OIDC) against a fake issuer: the redirect,
+    every check on the way back, and the grants that come from groups."""
+    import base64 as b64
+    import json as js
+    from urllib.parse import parse_qs, urlparse
+
+    issuer = "https://auth.example/application/o/livecam"
+    meta = {"issuer": issuer + "/", "authorization_endpoint": "https://auth.example/authorize/",
+            "token_endpoint": "https://auth.example/token/", "userinfo_endpoint": "https://auth.example/userinfo/"}
+    fake = {"nonce": None, "groups": None, "username": "kin@example.org", "token_status": 200,
+            "aud": "livecam", "iss": meta["issuer"], "token_posts": []}
+
+    def jwt(claims):
+        enc = lambda d: b64.urlsafe_b64encode(js.dumps(d).encode()).rstrip(b"=").decode()
+        return enc({"alg": "RS256"}) + "." + enc(claims) + ".sig"
+
+    def fake_get(url, **kw):
+        if url.endswith("/.well-known/openid-configuration"):
+            return _FakeHTTP(200, meta)
+        if url == meta["userinfo_endpoint"]:
+            info = {"preferred_username": fake["username"], "sub": "s1"}
+            if fake["groups"] is not None:
+                info["groups"] = fake["groups"]
+            return _FakeHTTP(200, info)
+        raise AssertionError("unexpected GET " + url)
+
+    def fake_post(url, data=None, **kw):
+        assert url == meta["token_endpoint"], url
+        fake["token_posts"].append(dict(data))
+        if fake["token_status"] != 200:
+            return _FakeHTTP(fake["token_status"], {"error": "invalid_grant"})
+        return _FakeHTTP(200, {"access_token": "at", "id_token": jwt({
+            "iss": fake["iss"], "aud": fake["aud"], "exp": time.time() + 300,
+            "nonce": fake["nonce"], "sub": "s1", "preferred_username": fake["username"]})})
+
+    saved = (livecam.OIDC_ISSUER, livecam.OIDC_CLIENT_ID, livecam.OIDC_CLIENT_SECRET,
+             livecam.requests.get, livecam.requests.post)
+    livecam.OIDC_ISSUER, livecam.OIDC_CLIENT_ID, livecam.OIDC_CLIENT_SECRET = issuer, "livecam", "s3cret"
+    livecam.requests.get, livecam.requests.post = fake_get, fake_post
+    livecam._oidc_meta.clear()
+    try:
+        def start(c, next_path="/"):
+            r = c.get(f"/login/sso?next={next_path}", headers={"Host": PUB})
+            q = parse_qs(urlparse(r.headers.get("Location", "")).query)
+            fake["nonce"] = q.get("nonce", [None])[0]
+            return r, q
+
+        def finish(c, q, state=None):
+            return c.get("/auth/callback?code=abc&state=" + (state or q["state"][0]), headers={"Host": PUB})
+
+        c = app.test_client()
+        page = c.get("/login", headers={"Host": PUB}).get_data(as_text=True)
+        check("sso: login page offers Sign in with Levantine", "Sign in with Levantine" in page)
+        check("sso: password form kept (folded away)", "<details" in page and 'name="password"' in page)
+
+        r, q = start(c, "/live/the-boiz")
+        check("sso: start redirects to Authentik", r.status_code == 302
+              and r.headers["Location"].startswith(meta["authorization_endpoint"]), r.headers.get("Location"))
+        check("sso: PKCE S256, state, nonce, our client and callback",
+              q.get("code_challenge_method") == ["S256"] and q.get("code_challenge")
+              and q.get("state") and q.get("nonce") and q.get("client_id") == ["livecam"]
+              and q.get("redirect_uri") == [f"https://{PUB}/auth/callback"], q)
+
+        r = finish(c, q, state="forged")
+        check("sso: a wrong state is refused", r.status_code == 400, r.status_code)
+        check("sso: no session after a wrong state",
+              c.get("/", headers={"Host": PUB, "Accept": "text/html"}).status_code == 302)
+
+        fake["groups"] = ["household", "cam-the-boiz"]
+        r, q = start(c, "/live/the-boiz")
+        r = finish(c, q)
+        check("sso: a good sign-in goes back where it started",
+              r.status_code == 302 and r.headers["Location"].endswith("/live/the-boiz"), r.headers.get("Location"))
+        post = fake["token_posts"][-1]
+        check("sso: the code exchange sends the PKCE verifier and our secret",
+              post.get("code_verifier") and post.get("client_secret") == "s3cret"
+              and post.get("redirect_uri") == f"https://{PUB}/auth/callback", post)
+        r = c.get("/", headers={"Host": PUB})
+        check("sso: the dashboard opens for the signed-in person", r.status_code == 200, r.status_code)
+        perms = livecam.load_permissions()
+        grants = livecam.check_permission("kin@example.org", perms)
+        check("sso: cam-the-boiz gives exactly that camera, no sound, PTZ or talk",
+              grants == ({"the-boiz"}, set(), set(), set()), grants)
+        r = c.get("/audit", headers={"Host": PUB, "Accept": "text/html"})
+        check("sso: no audit without admins", r.status_code in (302, 403), r.status_code)
+        r = c.get("/frigate/", headers={"Host": PUB, "Accept": "text/html"})
+        check("sso: no recordings without admins", r.status_code in (302, 403), r.status_code)
+
+        # A restart forgets the in-memory groups; the session brings them back.
+        livecam._sso_groups.clear()
+        c.get("/", headers={"Host": PUB})
+        check("sso: groups come back from the session after a restart",
+              livecam.check_permission("kin@example.org", perms)[0] == {"the-boiz"})
+
+        fake["groups"] = ["family", "cam-the-boiz", "cam-the-gurlz", "cam-audio", "cam-ptz"]
+        c2 = app.test_client()
+        _, q = start(c2)
+        finish(c2, q)
+        cams, audio, ptz, talk = livecam.check_permission("kin@example.org", perms)
+        check("sso: cam-audio gives sound on the granted cameras", audio == {"the-boiz", "the-gurlz"}, audio)
+        check("sso: cam-ptz grants PTZ (the camera must declare it too)", ptz == {"the-boiz", "the-gurlz"}
+              and livecam.ptz_capable_cameras() & ptz == {"the-boiz"}, (ptz, livecam.ptz_capable_cameras()))
+
+        fake["groups"], fake["username"] = ["admins"], "owner@example.org"
+        c3 = app.test_client()
+        _, q = start(c3)
+        finish(c3, q)
+        rec = livecam.user_record(perms, "owner@example.org")
+        check("sso: admins get every camera, sound, recordings and audit",
+              set(rec["cameras"]) == livecam.all_cameras(perms) and rec["audio"] and rec["recordings"]
+              and rec["audit"], rec)
+        r = c3.get("/audit", headers={"Host": PUB, "Accept": "text/html"})
+        check("sso: admins open the audit page", r.status_code == 200, r.status_code)
+
+        fake["groups"], fake["username"] = None, "nogroups@example.org"
+        c4 = app.test_client()
+        _, q = start(c4)
+        r = finish(c4, q)
+        check("sso: no groups claim -> refused, no session", r.status_code == 403
+              and c4.get("/", headers={"Host": PUB, "Accept": "text/html"}).status_code == 302, r.status_code)
+
+        fake["groups"] = ["admins"]
+        c5 = app.test_client()
+        _, q = start(c5)
+        fake["nonce"] = "someone-elses"
+        r = finish(c5, q)
+        check("sso: a wrong nonce is refused", r.status_code == 401, r.status_code)
+        _, q = start(c5)
+        fake["aud"] = "another-app"
+        r = finish(c5, q)
+        check("sso: a token for another client is refused", r.status_code == 401, r.status_code)
+        fake["aud"] = "livecam"
+        _, q = start(c5)
+        fake["token_status"] = 400
+        r = finish(c5, q)
+        check("sso: Authentik refusing the code -> refused", r.status_code == 401, r.status_code)
+        fake["token_status"] = 200
+        r = c5.get("/auth/callback?code=abc&state=x", headers={"Host": PUB})
+        check("sso: a callback with no sign-in started is refused", r.status_code == 400, r.status_code)
+        r = c5.get("/auth/callback?error=access_denied&state=x", headers={"Host": PUB})
+        check("sso: Authentik's access_denied shows a message", r.status_code == 401
+              and b"completed" in r.data, r.status_code)
+
+        r = app.test_client().post("/login", data={"username": "admin", "password": PASSWORD},
+                                   headers={"Host": PUB})
+        check("sso: the local (break-glass) password login still works", r.status_code == 302, r.status_code)
+    finally:
+        (livecam.OIDC_ISSUER, livecam.OIDC_CLIENT_ID, livecam.OIDC_CLIENT_SECRET,
+         livecam.requests.get, livecam.requests.post) = saved
+        livecam._oidc_meta.clear()
+        livecam._sso_groups.clear()
+
+
 def main():
     c = app.test_client()
 
@@ -1640,6 +1807,7 @@ def main():
         livecam._player_stats_last.clear()
 
     home_viewer_checks()
+    sso_checks()
 
     print()
     print("ALL PASS" if not failures else "FAILURES: " + ", ".join(failures))

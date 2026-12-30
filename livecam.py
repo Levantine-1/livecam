@@ -34,6 +34,9 @@ directly.
 """
 
 import asyncio
+import base64
+import hashlib
+import json
 import logging
 import os
 import re
@@ -43,6 +46,7 @@ import threading
 import time
 from datetime import datetime, time as dtime, timedelta, timezone
 from functools import wraps
+from urllib.parse import urlencode
 
 import requests
 import yaml
@@ -731,10 +735,15 @@ def home_viewer_grants(permissions):
         return set()
     cameras = entry.get("cameras", [])
     if cameras == "all":
-        # Every camera any account can see: a list kept in one place.
-        return {c for e in user_entries(permissions).values()
-                for c in (e.get("cameras") or []) if isinstance(c, str)}
+        return all_cameras(permissions)
     return {c for c in (cameras or []) if isinstance(c, str)}
+
+
+def all_cameras(permissions):
+    """Every camera any account in permissions.yml can see: the camera list,
+    kept in one place."""
+    return {c for e in user_entries(permissions).values()
+            for c in (e.get("cameras") or []) if isinstance(c, str)}
 
 
 def viewer():
@@ -760,6 +769,175 @@ def viewer_or_login(view):
         return login_required(view)(*args, **kwargs)
 
     return wrapped
+
+
+# --------------------------------------------------------------------------
+# Sign-in through Authentik (OIDC, 2026-12-30)
+# --------------------------------------------------------------------------
+# "Sign in with Levantine": the standard authorization-code flow with PKCE
+# against Authentik (auth.levantine.io). What a person may do comes from
+# their Authentik groups, not from permissions.yml:
+#
+#   admins          every camera, sound, PTZ, talk, recordings and audit
+#   cam-<camera>    that camera (the names in permissions.yml's lists)
+#   cam-audio       sound on the cameras they may see
+#   cam-ptz         PTZ and talk on them (the camera must declare it too)
+#
+# permissions.yml keeps its own accounts (the break-glass admin) and the
+# home-network viewer. Unset OIDC_* = no SSO, the password form only.
+OIDC_ISSUER = os.environ.get("OIDC_ISSUER", "").rstrip("/")
+OIDC_CLIENT_ID = os.environ.get("OIDC_CLIENT_ID", "")
+OIDC_CLIENT_SECRET = os.environ.get("OIDC_CLIENT_SECRET", "")
+OIDC_SCOPES = "openid email profile"
+SSO_ADMIN_GROUP = "admins"
+_oidc_meta = {}
+# username -> groups of everyone signed in through Authentik. Grants are
+# checked by username in places with no session (a running stream re-checks
+# every chunk), so the groups live here; current_user() refreshes them from
+# the session on every request, so a restart loses nothing.
+_sso_lock = threading.Lock()
+_sso_groups = {}
+
+
+def sso_enabled():
+    return bool(OIDC_ISSUER and OIDC_CLIENT_ID and OIDC_CLIENT_SECRET)
+
+
+def oidc_metadata():
+    if not _oidc_meta:
+        r = requests.get(OIDC_ISSUER + "/.well-known/openid-configuration", timeout=10)
+        r.raise_for_status()
+        _oidc_meta.update(r.json())
+    return _oidc_meta
+
+
+def grants_from_groups(groups, permissions):
+    """A permissions.yml-shaped entry for someone signed in through Authentik."""
+    groups = set(groups or ())
+    admin = SSO_ADMIN_GROUP in groups
+    everything = all_cameras(permissions)
+    cameras = everything if admin else {c for c in everything if f"cam-{c}" in groups}
+    return {
+        "cameras": sorted(cameras),
+        "audio": admin or "cam-audio" in groups,
+        "ptz": admin or "cam-ptz" in groups,
+        "talk": admin or "cam-ptz" in groups,
+        "recordings": admin,
+        "audit": admin,
+    }
+
+
+def remember_sso(username, groups):
+    with _sso_lock:
+        _sso_groups[username] = frozenset(groups)
+
+
+def user_record(permissions, username):
+    """The grants of `username`: from their Authentik groups if they signed in
+    that way, else their permissions.yml entry, else {} (nothing)."""
+    if not username or username == HOME_VIEWER:
+        return {}
+    with _sso_lock:
+        groups = _sso_groups.get(username)
+    if groups is not None:
+        return grants_from_groups(groups, permissions)
+    return user_entries(permissions).get(username) or {}
+
+
+def _oidc_redirect_uri():
+    # The name the browser used: livecam.levantine.io (or the old -lan name),
+    # both registered with Authentik.
+    return f"https://{request.host}/auth/callback"
+
+
+def _id_token_claims(id_token):
+    """The payload of an ID token received straight from the token endpoint.
+
+    Its signature isn't checked: the token came from Authentik over TLS in
+    the back-channel exchange this app made itself (OIDC Core 3.1.3.7 allows
+    that). Issuer, audience, expiry and nonce are still checked by the caller.
+    """
+    try:
+        payload = id_token.split(".")[1]
+        return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    except (IndexError, ValueError):
+        return None
+
+
+def _login_page(error=None, status=200, local_error=False, target="/"):
+    return render_template("login.html", error=error, next=target, sso=sso_enabled(),
+                           local_error=local_error), status
+
+
+@app.route("/login/sso")
+def login_sso():
+    if not sso_enabled():
+        abort(404)
+    try:
+        meta = oidc_metadata()
+    except requests.RequestException:
+        log.exception("sso: Authentik discovery failed")
+        return _login_page("Couldn't reach the sign-in service. Try again, or use a "
+                           "livecam account.", 502)
+    verifier = secrets.token_urlsafe(48)
+    challenge = base64.urlsafe_b64encode(
+        hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    state, nonce = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
+    session["oidc"] = {"state": state, "nonce": nonce, "verifier": verifier,
+                       "next": _safe_next(request.args.get("next")) or "/"}
+    return redirect(meta["authorization_endpoint"] + "?" + urlencode({
+        "response_type": "code", "client_id": OIDC_CLIENT_ID,
+        "redirect_uri": _oidc_redirect_uri(), "scope": OIDC_SCOPES,
+        "state": state, "nonce": nonce,
+        "code_challenge": challenge, "code_challenge_method": "S256",
+    }))
+
+
+@app.route("/auth/callback")
+def oidc_callback():
+    if not sso_enabled():
+        abort(404)
+    pending = session.pop("oidc", None)
+    if request.args.get("error"):
+        log.info("sso: sign-in not completed: %s", request.args.get("error"))
+        return _login_page("Sign-in wasn't completed. Try again.", 401)
+    if not pending or not secrets.compare_digest(request.args.get("state", ""), pending["state"]):
+        return _login_page("That sign-in expired. Try again.", 400)
+    try:
+        meta = oidc_metadata()
+        r = requests.post(meta["token_endpoint"], timeout=10, data={
+            "grant_type": "authorization_code", "code": request.args.get("code", ""),
+            "redirect_uri": _oidc_redirect_uri(), "code_verifier": pending["verifier"],
+            "client_id": OIDC_CLIENT_ID, "client_secret": OIDC_CLIENT_SECRET,
+        })
+        if r.status_code != 200:
+            log.warning("sso: token exchange refused (%s): %s", r.status_code, r.text[:200])
+            return _login_page("The sign-in service refused that sign-in. Try again.", 401)
+        tokens = r.json()
+        claims = _id_token_claims(tokens.get("id_token", "")) or {}
+        aud = claims.get("aud")
+        aud = aud if isinstance(aud, list) else [aud]
+        if (claims.get("nonce") != pending["nonce"] or claims.get("iss") != meta["issuer"]
+                or OIDC_CLIENT_ID not in aud or float(claims.get("exp", 0)) < time.time()):
+            log.warning("sso: ID token failed its checks (iss=%s aud=%s)", claims.get("iss"), aud)
+            return _login_page("That sign-in couldn't be verified. Try again.", 401)
+        info = requests.get(meta["userinfo_endpoint"], timeout=10, headers={
+            "Authorization": "Bearer " + tokens.get("access_token", "")}).json()
+    except (requests.RequestException, ValueError, KeyError):
+        log.exception("sso: talking to Authentik failed")
+        return _login_page("Couldn't reach the sign-in service. Try again.", 502)
+
+    username = info.get("preferred_username") or claims.get("preferred_username")
+    groups = info.get("groups", claims.get("groups"))
+    if not username or not isinstance(groups, list):
+        # No groups claim means no way to know what they may see: nothing.
+        log.warning("sso: no username or groups in the answer for sub=%s", claims.get("sub"))
+        return _login_page("Your account has no camera access set up.", 403)
+    _start_session(username)
+    session["sso_groups"] = groups
+    remember_sso(username, groups)
+    log.info("login ok (sso) user=%s ip=%s groups=%s", username, _client_ip(), ",".join(groups))
+    return redirect(pending["next"])
 
 
 def _client_ip():
@@ -856,7 +1034,10 @@ def current_user():
         # Logged in before session ids existed: give it one now so it can
         # still be terminated from the audit page.
         session["sid"] = secrets.token_urlsafe(16)
-    return session.get("user")
+    user = session.get("user")
+    if user and isinstance(session.get("sso_groups"), list):
+        remember_sso(user, session["sso_groups"])
+    return user
 
 
 def _start_session(username):
@@ -918,9 +1099,8 @@ def login():
             log.warning("login failed user=%s ip=%s", username, ip)
             error = "Incorrect username or password."
 
-    return render_template("login.html", error=error, next=target), (
-        200 if request.method == "GET" else 401
-    )
+    return _login_page(error, 200 if request.method == "GET" else 401,
+                       local_error=request.method == "POST", target=target)
 
 
 @app.route("/logout", methods=["GET", "POST"])
@@ -958,7 +1138,7 @@ def check_permission(username, permissions, now=None):
     if username == HOME_VIEWER:
         # Video only, whatever the entry says: no audio, PTZ or talk.
         return home_viewer_grants(permissions), set(), set(), set()
-    user_perms = user_entries(permissions).get(username)
+    user_perms = user_record(permissions, username)
     if not user_perms:
         return set(), set(), set(), set()
 
@@ -2172,7 +2352,7 @@ def soundboard_upload():
     stored clip is playable into a room by anyone with `talk`, so adding one
     is deliberately a higher bar than playing one."""
     permissions = load_permissions()
-    if not (user_entries(permissions).get(current_user()) or {}).get("recordings"):
+    if not user_record(permissions, current_user()).get("recordings"):
         abort(403)
 
     upload = request.files.get("clip")
@@ -2193,7 +2373,7 @@ def soundboard_upload():
 @login_required
 def soundboard_delete(clip_id):
     permissions = load_permissions()
-    if not (user_entries(permissions).get(current_user()) or {}).get("recordings"):
+    if not user_record(permissions, current_user()).get("recordings"):
         abort(403)
 
     path = _clip_path(clip_id)
@@ -2212,7 +2392,7 @@ def soundboard_delete(clip_id):
 @login_required
 def soundboard_rename(clip_id):
     permissions = load_permissions()
-    if not (user_entries(permissions).get(current_user()) or {}).get("recordings"):
+    if not user_record(permissions, current_user()).get("recordings"):
         abort(403)
 
     label = (request.get_json(silent=True) or {}).get("label")
@@ -2240,7 +2420,7 @@ def soundboard_save():
     room the camera sits in has to stay quiet.
     """
     permissions = load_permissions()
-    if not (user_entries(permissions).get(current_user()) or {}).get("recordings"):
+    if not user_record(permissions, current_user()).get("recordings"):
         abort(403)
 
     upload = request.files.get("clip")
@@ -2428,8 +2608,8 @@ def dashboard():
         # /frigate/ route enforces, so the link never points somewhere the
         # user would be refused.
         recordings_allowed=bool(
-            user_entries(permissions).get(username, {}).get("recordings")),
-        audit_allowed=bool(user_entries(permissions).get(username, {}).get("audit")),
+            user_record(permissions, username).get("recordings")),
+        audit_allowed=bool(user_record(permissions, username).get("audit")),
         # SD away from home: every frame on the public route crosses the home
         # uplink and is billed as AWS egress, and SD is roughly a tenth of the
         # cost. At home there is nothing to save, so HD.
@@ -2447,7 +2627,7 @@ def dashboard():
 
 
 def _require_audit_grant():
-    if not user_entries(load_permissions()).get(current_user(), {}).get("audit"):
+    if not user_record(load_permissions(), current_user()).get("audit"):
         abort(403)
 
 
@@ -2564,7 +2744,7 @@ def frigate(path):
     it sees every camera and hears recorded audio. So a user who is allowed
     one camera, or no audio, must not simply inherit the archive.
     """
-    if not user_entries(load_permissions()).get(current_user(), {}).get("recordings"):
+    if not user_record(load_permissions(), current_user()).get("recordings"):
         abort(403)
 
     # Frigate's own login is disabled; it trusts this header instead, which
